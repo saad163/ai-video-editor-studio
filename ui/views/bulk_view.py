@@ -1316,13 +1316,22 @@ class BulkView(QWidget):
         # 7. Actions Button
         btn_remove = QPushButton("Remove")
         btn_remove.setStyleSheet("background: #1E293B; color: #CBD5E1; border: 1px solid #334155; border-radius: 4px; padding: 3px 8px; font-size: 11px;")
-        btn_remove.clicked.connect(lambda chk, r=row: self._remove_row(r))
+        btn_remove.clicked.connect(lambda _chk=False, b=btn_remove: self._remove_row_by_button(b))
         self.table.setCellWidget(row, 7, btn_remove)
 
-    def _remove_row(self, row: int) -> None:
-        self.table.removeRow(row)
+    def _remove_row_by_button(self, btn: QPushButton) -> None:
         for r in range(self.table.rowCount()):
-            self.table.item(r, 0).setText(str(r + 1))
+            if self.table.cellWidget(r, 7) is btn:
+                self._remove_row(r)
+                return
+
+    def _remove_row(self, row: int) -> None:
+        if 0 <= row < self.table.rowCount():
+            self.table.removeRow(row)
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, 0)
+            if item is not None:
+                item.setText(str(r + 1))
         self._update_badge()
 
     def _clear_completed(self) -> None:
@@ -1349,6 +1358,8 @@ class BulkView(QWidget):
     # ── Queue Execution ────────────────────────────────────────────────────────
 
     def _start_queue(self) -> None:
+        if getattr(self, "_worker", None) is not None and self._worker.isRunning():
+            return
         if self.table.rowCount() == 0:
             QMessageBox.information(self, "Queue Empty", "Please scan a directory or add audio files to the queue.")
             return
@@ -1403,7 +1414,7 @@ class BulkView(QWidget):
                 stroke_color=self._stroke_color,
                 stroke_thickness=self._stroke_thickness,
                 font_size=self._font_size,
-                font_family=self.combo_font.currentText().split(" ")[0],
+                font_family=self.combo_font.currentText().split("(")[0].replace(" Bold", "").strip() or "Montserrat",
                 bold=self._is_bold,
                 italic=self._is_italic,
                 box_padding=self._box_padding,

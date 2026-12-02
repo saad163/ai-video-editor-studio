@@ -227,11 +227,18 @@ class SmartSceneMatcher:
                 try:
                     cached_matches = json.loads(cached_row["matches_json"])
                     scenes_by_id = {s.scene_id: s for s in available_scenes if s.scene_id is not None}
+                    scenes_by_key = {(str(s.video_path), s.scene_index): s for s in available_scenes}
                     scenes_by_idx = {s.scene_index: s for s in available_scenes}
                     for item in cached_matches:
                         ch_i = item.get("chunk_index")
                         if ch_i is not None and 0 <= ch_i < len(chunks):
-                            matched_s = scenes_by_id.get(item.get("scene_id")) or scenes_by_idx.get(item.get("scene_index"))
+                            vp = item.get("video_path")
+                            si = item.get("scene_index")
+                            matched_s = (
+                                scenes_by_id.get(item.get("scene_id"))
+                                or (scenes_by_key.get((vp, si)) if vp is not None and si is not None else None)
+                                or scenes_by_idx.get(si)
+                            )
                             if matched_s:
                                 chunks[ch_i].matched_scene = matched_s
                             else:
@@ -273,9 +280,15 @@ class SmartSceneMatcher:
             try:
                 import concurrent.futures
                 logger.info("Attempting Google Gemini batch narrative matching (Language: %s)...", language)
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(self._match_with_gemini, chunks, scene_pool, language)
+                executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                future = executor.submit(self._match_with_gemini, chunks, scene_pool, language)
+                try:
                     matched = future.result(timeout=240.0)
+                except (concurrent.futures.TimeoutError, TimeoutError):
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
+                finally:
+                    executor.shutdown(wait=False)
 
                 # Persist completed match result into SQLite cache
                 if vo_hash and vid_hash:
@@ -285,6 +298,7 @@ class SmartSceneMatcher:
                                 "chunk_index": ch.chunk_index,
                                 "scene_id": ch.matched_scene.scene_id if ch.matched_scene else None,
                                 "scene_index": ch.matched_scene.scene_index if ch.matched_scene else None,
+                                "video_path": str(ch.matched_scene.video_path) if ch.matched_scene and ch.matched_scene.video_path else None,
                                 "start_sec": ch.matched_scene.start_sec if ch.matched_scene else 0.0,
                                 "end_sec": ch.matched_scene.end_sec if ch.matched_scene else 0.0,
                             }

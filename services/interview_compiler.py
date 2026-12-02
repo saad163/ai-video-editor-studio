@@ -85,11 +85,13 @@ class InterviewCompileConfig:
     interview_config: dict[str, Any] = field(default_factory=dict)
     bg_image_path: Optional[str] = None
     bg_blur_amount: float = 0.0
+    sfx_path: Optional[Path] = None
 
     def __post_init__(self) -> None:
+        self.interview_config = dict(self.interview_config)
         if self.bg_image_path and "bg_image_path" not in self.interview_config:
             self.interview_config["bg_image_path"] = self.bg_image_path
-        if self.bg_blur_amount and "bg_blur_amount" not in self.interview_config:
+        if self.bg_blur_amount and "bg_blur_amount" not in self.interview_config and "bg_blur" not in self.interview_config:
             self.interview_config["bg_blur_amount"] = self.bg_blur_amount
 
 
@@ -301,6 +303,7 @@ class InterviewCompiler:
             progress_cb=_final_prog,
             total_duration=final_dur,
             resolution=self.cfg.resolution,
+            sfx_path=self.cfg.sfx_path,
         )
 
         self._render_progress(100)
@@ -331,6 +334,7 @@ class InterviewCompiler:
             target_end = round(target_start + dur, 2)
 
             cleaned.append({
+                "segment_id": int(c.get("segment_id", len(cleaned) + 1)),
                 "source_video": str(Path(source).resolve()),
                 "trim_start_sec": trim_start,
                 "trim_end_sec": trim_end,
@@ -348,8 +352,14 @@ class InterviewCompiler:
                 "norm_h": float(c.get("norm_h", 1.0)),
             })
 
-        # Sort chronologically by target_start_sec
+        # Sort chronologically and resolve any overlapping target intervals
         cleaned.sort(key=lambda x: x["target_start_sec"])
+        prev_end = 0.0
+        for item in cleaned:
+            if item["target_start_sec"] < prev_end:
+                item["target_start_sec"] = round(prev_end, 2)
+                item["target_end_sec"] = round(item["target_start_sec"] + item["duration_sec"], 2)
+            prev_end = item["target_end_sec"]
         return cleaned
 
     def _filter_subtitles_for_interviews(
@@ -424,7 +434,8 @@ class InterviewCompiler:
             # 2. Render styled interview clip
             self._status(f"Styling interview clip {idx+1}/{len(confirmed_clips)}: {clip['label']} ({dur:.1f}s)...")
             styled_clip_path = temp_dir / f"styled_interview_{idx:02d}.mp4"
-            self._render_single_styled_interview_clip(clip, styled_clip_path, temp_dir)
+            clip_with_idx = {**clip, "_timeline_idx": idx}
+            self._render_single_styled_interview_clip(clip_with_idx, styled_clip_path, temp_dir)
             timeline_clips.append(styled_clip_path)
 
             current_time = t_end
@@ -508,12 +519,14 @@ class InterviewCompiler:
         crop_left = max(0, int(clip.get("crop_left", 0)))
         crop_right = max(0, int(clip.get("crop_right", 0)))
 
-        # Fallback to normalized ratio coordinates if pixel margins are 0 but norm_w < 1.0
-        if crop_top == 0 and crop_bottom == 0 and crop_left == 0 and crop_right == 0 and float(clip.get("norm_w", 1.0)) < 0.999:
-            nx = float(clip.get("norm_x", 0.0))
-            ny = float(clip.get("norm_y", 0.0))
-            nw = float(clip.get("norm_w", 1.0))
-            nh = float(clip.get("norm_h", 1.0))
+        # Fallback to normalized ratio coordinates if pixel margins are 0 but normalized box differs from full frame
+        nx = float(clip.get("norm_x", 0.0))
+        ny = float(clip.get("norm_y", 0.0))
+        nw = float(clip.get("norm_w", 1.0))
+        nh = float(clip.get("norm_h", 1.0))
+        if crop_top == 0 and crop_bottom == 0 and crop_left == 0 and crop_right == 0 and (
+            nw < 0.999 or nh < 0.999 or nx > 0.001 or ny > 0.001
+        ):
             crop_left = int(round(nx * sw))
             crop_top = int(round(ny * sh))
             crop_right = max(0, sw - crop_left - int(round(nw * sw)))
@@ -558,7 +571,11 @@ class InterviewCompiler:
         has_rounded = (corner_shape == "rounded" and corner_curve > 0)
         radius = min(corner_curve, min(fw, fh) // 2) if has_rounded else 0
 
-        prefix = f"clip_{clip.get('segment_id', 0)}"
+        prefix = (
+            f"clip_{clip['_timeline_idx']}_{clip.get('segment_id', 0)}"
+            if "_timeline_idx" in clip
+            else f"clip_{clip.get('segment_id', 0)}"
+        )
         if has_rounded:
             mask_img = Image.new("L", (fw, fh), 0)
             d_mask = ImageDraw.Draw(mask_img)
@@ -632,13 +649,13 @@ class InterviewCompiler:
 
         mask_idx = None
         if mask_path and mask_path.exists():
-            extra_inputs.extend(["-i", str(mask_path)])
+            extra_inputs.extend(["-loop", "1", "-framerate", str(OUTPUT_FPS), "-i", str(mask_path)])
             mask_idx = next_input_idx
             next_input_idx += 1
 
         border_idx = None
         if border_path and border_path.exists():
-            extra_inputs.extend(["-i", str(border_path)])
+            extra_inputs.extend(["-loop", "1", "-framerate", str(OUTPUT_FPS), "-i", str(border_path)])
             border_idx = next_input_idx
             next_input_idx += 1
 
@@ -660,37 +677,38 @@ class InterviewCompiler:
         # Foreground & compositing:
         filt_parts = [bg_filt]
         fg_crop_prefix = f"{crop_filt}," if crop_filt else ""
+        fg_norm = f"fps={OUTPUT_FPS},setpts=PTS-STARTPTS,"
 
         if person_mask_idx is not None:
             logger.info("Compositing background-removed interview foreground subject onto blurred background")
             if mask_idx is not None:
                 filt_parts.append(
-                    f"[0:v]{fg_crop_prefix}scale={fw}:{fh}:flags=lanczos[fg];"
-                    f"[{person_mask_idx}:v]scale={fw}:{fh}[fg_pmask];"
-                    f"[{mask_idx}:v]scale={fw}:{fh}[fg_rmask];"
+                    f"[0:v]{fg_norm}{fg_crop_prefix}scale={fw}:{fh}:flags=lanczos[fg];"
+                    f"[{person_mask_idx}:v]setpts=PTS-STARTPTS,scale={fw}:{fh},format=gray[fg_pmask];"
+                    f"[{mask_idx}:v]scale={fw}:{fh},format=gray[fg_rmask];"
                     f"[fg_pmask][fg_rmask]blend=all_mode=multiply[fg_comb_mask];"
                     f"[fg][fg_comb_mask]alphamerge[fg_alpha];"
-                    f"[bg][fg_alpha]overlay=(W-w)/2:(H-h)/2[layer1]"
+                    f"[bg][fg_alpha]overlay=(W-w)/2:(H-h)/2:shortest=1[layer1]"
                 )
             else:
                 filt_parts.append(
-                    f"[0:v]{fg_crop_prefix}scale={fw}:{fh}:flags=lanczos[fg];"
-                    f"[{person_mask_idx}:v]scale={fw}:{fh}[fg_mask];"
+                    f"[0:v]{fg_norm}{fg_crop_prefix}scale={fw}:{fh}:flags=lanczos[fg];"
+                    f"[{person_mask_idx}:v]setpts=PTS-STARTPTS,scale={fw}:{fh},format=gray[fg_mask];"
                     f"[fg][fg_mask]alphamerge[fg_alpha];"
-                    f"[bg][fg_alpha]overlay=(W-w)/2:(H-h)/2[layer1]"
+                    f"[bg][fg_alpha]overlay=(W-w)/2:(H-h)/2:shortest=1[layer1]"
                 )
             base_layer = "[layer1]"
         elif mask_idx is not None:
             filt_parts.append(
-                f"[0:v]{fg_crop_prefix}scale={fw}:{fh}:flags=lanczos[fg];"
+                f"[0:v]{fg_norm}{fg_crop_prefix}scale={fw}:{fh}:flags=lanczos[fg];"
                 f"[fg][{mask_idx}:v]alphamerge[fg_masked];"
-                f"[bg][fg_masked]overlay=(W-w)/2:(H-h)/2[layer1]"
+                f"[bg][fg_masked]overlay=(W-w)/2:(H-h)/2:shortest=1[layer1]"
             )
             base_layer = "[layer1]"
         else:
             filt_parts.append(
-                f"[0:v]{fg_crop_prefix}scale={fw}:{fh}:flags=lanczos[fg];"
-                f"[bg][fg]overlay=(W-w)/2:(H-h)/2[layer1]"
+                f"[0:v]{fg_norm}{fg_crop_prefix}scale={fw}:{fh}:flags=lanczos[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1[layer1]"
             )
             base_layer = "[layer1]"
 
@@ -715,6 +733,7 @@ class InterviewCompiler:
             *enc,
             "-r", str(OUTPUT_FPS),
             "-an",  # Audio will be combined cleanly in the master audio assembly pass
+            "-sn",  # Strip any embedded soft-subtitle streams
             str(output_path),
         ]
 
@@ -838,7 +857,7 @@ class InterviewCompiler:
                 filt = (
                     f"[0:a]volume=1.0[a0];"
                     f"[1:a]volume={bgm_volume:.3f}[a1];"
-                    f"[a0][a1]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                    f"[a0][a1]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
                 )
                 cmd_int = [
                     _ff(), "-y",
@@ -909,7 +928,8 @@ class InterviewCompiler:
         concat_txt = temp_dir / "audio_concat_list.txt"
         with open(concat_txt, "w", encoding="utf-8") as f:
             for p in audio_parts:
-                f.write(f"file '{p.resolve()}'\n")
+                fp = str(p.resolve()).replace("\\", "/").replace("'", "'\\''")
+                f.write(f"file '{fp}'\n")
 
         cmd_merge = [
             _ff(), "-y",

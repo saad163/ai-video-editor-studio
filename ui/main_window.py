@@ -36,19 +36,26 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("AutoCut - AI Video Editor")
-        self.resize(1280, 800)
-        self.setMinimumSize(1024, 640)
+        screen = QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            w = min(1280, max(1024, avail.width() - 40))
+            h = min(800, max(640, avail.height() - 40))
+            self.resize(w, h)
+        else:
+            self.resize(1280, 800)
+        self.setMinimumSize(960, 600)
         self._center_window()
         self._setup_ui()
 
     def _center_window(self) -> None:
-        """Center the main window on screen."""
+        """Center the main window on the active screen available geometry."""
         screen = QApplication.primaryScreen()
         if screen:
             geo = screen.availableGeometry()
-            x = (geo.width() - 1280) // 2
-            y = (geo.height() - 800) // 2
-            self.move(max(0, x), max(0, y))
+            x = geo.x() + max(0, (geo.width() - self.width()) // 2)
+            y = geo.y() + max(0, (geo.height() - self.height()) // 2)
+            self.move(x, y)
 
     def _setup_ui(self) -> None:
         central_widget = QWidget()
@@ -92,6 +99,11 @@ class MainWindow(QMainWindow):
         self.player_view.play_video(Path(video_path))
 
     def _on_page_changed(self, index: int) -> None:
+        if index != 4 and hasattr(self.player_view, "_player"):
+            try:
+                self.player_view._player.pause()
+            except Exception:
+                pass
         self.stack.setCurrentIndex(index)
         # Auto-refresh assets view or player view on entry
         if index == 3:
@@ -103,6 +115,30 @@ class MainWindow(QMainWindow):
         self.sidebar.set_active_page(0)
         self.stack.setCurrentIndex(0)
         if template_name == "template_1":
+            self.studio_view.combo_format.setCurrentIndex(0)
             self.studio_view.chk_include_images.setChecked(True)
         elif template_name == "template_2":
-            self.studio_view.combo_format.setCurrentIndex(0)
+            self.studio_view.combo_format.setCurrentIndex(1)
+        elif template_name == "template_3":
+            self.studio_view.combo_format.setCurrentIndex(2)
+
+    def closeEvent(self, event) -> None:
+        """Cleanly stop background workers and release media handles on application close."""
+        for w in (
+            getattr(self.studio_view, "_worker", None),
+            getattr(self.studio_view, "_scan_worker", None),
+            getattr(self.bulk_view, "_worker", None),
+        ):
+            if w is not None and w.isRunning():
+                if hasattr(w, "cancel"):
+                    w.cancel()
+                elif hasattr(w, "stop"):
+                    w.stop()
+                w.wait(2000)
+        if hasattr(self.player_view, "_player"):
+            try:
+                self.player_view._player.stop()
+                self.player_view._player.setSource(QUrl())
+            except Exception:
+                pass
+        super().closeEvent(event)

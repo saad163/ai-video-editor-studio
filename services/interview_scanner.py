@@ -32,7 +32,8 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-INTERVIEW_FILTER_VERSION = "v2_strict_twoperson"
+INTERVIEW_FILTER_VERSION = "v3_strict_man_to_man"
+STRICT_FILTER_VERSION = INTERVIEW_FILTER_VERSION
 
 
 def extract_video_frame(video_path: Path, timestamp_sec: float) -> Optional["np.ndarray"]:
@@ -45,17 +46,30 @@ def extract_video_frame(video_path: Path, timestamp_sec: float) -> Optional["np.
     import numpy as np
     from core.ffmpeg_wrapper import _ff
 
+    import sys
+    import cv2
+    import numpy as np
+    from core.ffmpeg_wrapper import _ff
+
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
     # 1. OpenCV attempt
+    cap = None
     try:
         cap = cv2.VideoCapture(str(video_path))
         if cap.isOpened():
             cap.set(cv2.CAP_PROP_POS_MSEC, float(max(0.0, timestamp_sec) * 1000.0))
             ret, frame = cap.read()
-            cap.release()
             if ret and frame is not None and frame.size > 0:
                 return frame
     except Exception as exc:
         logger.debug("OpenCV frame extract fallback on %s at %.2fs: %s", video_path.name, timestamp_sec, exc)
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
 
     # 2. FFmpeg image2pipe fallback (100% reliable for AV1 / av01 / 60fps files)
     try:
@@ -70,7 +84,10 @@ def extract_video_frame(video_path: Path, timestamp_sec: float) -> Optional["np.
             "-v", "quiet",
             "-",
         ]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=8, creationflags=no_win,
+        )
         if proc.returncode == 0 and len(proc.stdout) == (320 * 180 * 3):
             return np.frombuffer(proc.stdout, dtype=np.uint8).reshape((180, 320, 3))
     except Exception as exc:
@@ -93,6 +110,8 @@ class InterviewSegment:
     speaker: str = "Speaker" # Identified or assigned speaker label
     interview_score: float = 1.0 # 0.0 to 1.0 visual framing / human presence confidence
     is_human_verified: bool = True # True if candidate frame verified with face / human presence
+    is_man_to_man_interview: bool = False # True if strict two-person / man-to-man evidence found
+    interview_confidence: float = 1.0 # Alias / composite man-to-man interview confidence score
 
 
 def format_timestamp_mmss(seconds: float) -> str:
@@ -303,6 +322,8 @@ class InterviewScanner:
                                 speaker=item.get("speaker", "Speaker"),
                                 interview_score=float(item.get("interview_score", 1.0)),
                                 is_human_verified=bool(item.get("is_human_verified", True)),
+                                is_man_to_man_interview=bool(item.get("is_man_to_man_interview", False)),
+                                interview_confidence=float(item.get("interview_confidence", item.get("interview_score", 1.0))),
                             )
                             for item in data
                         ]
@@ -361,6 +382,8 @@ class InterviewScanner:
                         "speaker": s.speaker,
                         "interview_score": s.interview_score,
                         "is_human_verified": s.is_human_verified,
+                        "is_man_to_man_interview": s.is_man_to_man_interview,
+                        "interview_confidence": s.interview_confidence,
                     }
                     for s in verified_segments
                 ]
@@ -387,10 +410,13 @@ class InterviewScanner:
         progress_cb: Optional[Callable[[int, str], None]] = None,
     ) -> list[InterviewSegment]:
         """
-        Sample key frames across candidate segments and score interview-style framing.
+        Sample 5 key frames across each candidate segment (start, quarter, mid, three-quarter, end)
+        and score man-to-man / two-person interview framing.
         In strict mode:
-          - Prioritizes/requires man-to-man / two-person interview framing or single interview speaker.
-          - Rejects non-human B-roll, distant landscape, crowd, slides, and unrelated non-interview footage.
+          - Strictly requires man-to-man / two-person interview evidence:
+            either >= 2 distinct faces in a frame OR alternating/conversational left+right
+            speaker framing across sampled frames.
+          - Rejects solo B-roll, graphics/slides, crowd/scenery, and non-interview shots.
         In all/relaxed mode:
           - Retains all segments with attached interview framing scores.
         """
@@ -404,15 +430,14 @@ class InterviewScanner:
         for idx, seg in enumerate(segments):
             if progress_cb:
                 pct = 85 + int((idx / max(1, len(segments))) * 13)
-                progress_cb(pct, f"Verifying interview framing for clip #{seg.segment_id}...")
+                progress_cb(pct, f"Verifying man-to-man interview framing for clip #{seg.segment_id}...")
 
-            # Sample 3 frames across segment duration: 20%, 50%, 80%
-            s1 = seg.start_sec + (seg.duration_sec * 0.20)
-            s2 = seg.start_sec + (seg.duration_sec * 0.50)
-            s3 = seg.start_sec + (seg.duration_sec * 0.80)
+            # Sample 5 frames across segment duration: start (10%), quarter (30%), mid (50%), 3/4 (70%), end (90%)
+            sample_ratios = (0.10, 0.30, 0.50, 0.70, 0.90)
             frame_scores = []
 
-            for sample_s in (s1, s2, s3):
+            for ratio in sample_ratios:
+                sample_s = seg.start_sec + (seg.duration_sec * ratio)
                 frame = extract_video_frame(video_path, sample_s)
                 if frame is not None:
                     res = evaluate_interview_framing(frame)
@@ -420,48 +445,52 @@ class InterviewScanner:
 
             if frame_scores:
                 max_score = max(f["score"] for f in frame_scores)
-                has_two_person = any(f.get("is_two_person", False) for f in frame_scores)
-                has_speaker = any(f.get("is_speaker", False) or f.get("face_count", 0) >= 1 for f in frame_scores)
+                has_two_person_frame = any(f.get("is_two_person", False) or f.get("face_count", 0) >= 2 for f in frame_scores)
+                speaker_frames = [f for f in frame_scores if f.get("is_speaker", False) or f.get("face_count", 0) >= 1]
+                all_cx = [
+                    cx
+                    for f in frame_scores
+                    for (cx, _cy) in (f.get("face_centers_norm") or [])
+                ]
+                has_left = any(f.get("has_left_speaker", False) for f in frame_scores)
+                has_right = any(f.get("has_right_speaker", False) for f in frame_scores)
+                # Alternating two-person shots: >=2 speaker frames with distinct horizontal positions
+                alternating_two_person = len(speaker_frames) >= 2 and (
+                    (has_left and has_right) or (len(all_cx) >= 2 and (max(all_cx) - min(all_cx)) >= 0.20)
+                )
+                is_man_to_man = bool(has_two_person_frame or alternating_two_person)
                 has_human = any(f.get("is_interview", False) or f.get("score", 0.0) >= 0.40 for f in frame_scores)
             else:
-                max_score = 1.0
-                has_two_person = False
-                has_speaker = True
-                has_human = True
+                max_score = 0.0
+                is_man_to_man = False
+                has_human = False
 
-            seg.interview_score = round(float(max_score), 3)
-            seg.is_human_verified = bool(has_human)
+            seg.interview_confidence = round(float(max_score), 3)
+            seg.interview_score = seg.interview_confidence
+            seg.is_man_to_man_interview = is_man_to_man
+            seg.is_human_verified = bool(is_man_to_man if filter_mode == "strict" else has_human)
 
-            # If two-person / man-to-man framing was detected and speaker is default, enrich speaker label
-            if has_two_person and seg.speaker in ("Speaker", "Guest"):
+            if is_man_to_man and seg.speaker in ("Speaker", "Guest"):
                 seg.speaker = "Two-Person Dialogue"
 
             if filter_mode == "strict":
-                # Strict mode: Requires verified interview speaker or two-person interview framing
-                # Non-interview clips (scenery, graphics, slides, non-human b-roll) are rejected
-                if (has_human or has_speaker or has_two_person) and max_score >= 0.38:
+                if is_man_to_man and max_score >= 0.45:
                     verified.append(seg)
                 else:
                     logger.info(
-                        "Strict interview filter rejected candidate #%d ('%s') score=%.2f (lacks human/interview subject)",
+                        "Strict man-to-man filter rejected candidate #%d ('%s') score=%.2f (man_to_man=%s)",
                         seg.segment_id,
                         seg.label,
                         max_score,
+                        is_man_to_man,
                     )
             else:
                 # In "all" mode, retain all segments
                 verified.append(seg)
 
-        # Safe empty handling: If strict filtering eliminated every segment, log warning and preserve all
         if not verified and segments:
-            logger.warning("Strict interview filter produced 0 clips; falling back to all candidate segments.")
-            return list(segments)
-
-        # Re-number segment IDs sequentially
-        for new_id, seg in enumerate(verified, start=1):
-            seg.segment_id = new_id
-
-        return verified
+            logger.warning("Strict man-to-man interview filter produced 0 clips.")
+            return []
 
         # Re-number segment IDs sequentially
         for new_id, seg in enumerate(verified, start=1):

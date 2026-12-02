@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Sequence
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
@@ -22,9 +22,12 @@ from PySide6.QtCore import Qt, Signal, QUrl
 from PySide6.QtGui import QDesktopServices, QColor, QPalette, QPixmap
 
 from utils.config import get_config
+from utils.logger import get_logger
 from core.ffmpeg_wrapper import _nvenc_available
 from ui.workers.video_worker import VideoRenderWorker
 from utils.file_helpers import is_video_file, is_image_file
+
+logger = get_logger(__name__)
 
 
 def _make_combo_view() -> QListView:
@@ -721,6 +724,7 @@ class StudioView(QWidget):
         timing_layout.addWidget(self.slider_clip_dur)
 
         dur_hint = QLabel("Decouples visual changes from short subtitle words for smooth cinematic pace (1s to 20s).")
+        dur_hint.setWordWrap(True)
         dur_hint.setStyleSheet("font-size: 11px; color: #71717A;")
         timing_layout.addWidget(dur_hint)
 
@@ -742,6 +746,7 @@ class StudioView(QWidget):
         timing_layout.addWidget(self.slider_mix_ratio)
 
         mix_hint = QLabel("Controls ratio of Ken Burns character stills vs. sliced raw episode video clips.")
+        mix_hint.setWordWrap(True)
         mix_hint.setStyleSheet("font-size: 11px; color: #71717A;")
         timing_layout.addWidget(mix_hint)
 
@@ -1105,11 +1110,11 @@ class StudioView(QWidget):
         pad_row.addWidget(self.slider_box_padding, stretch=1)
         pad_row.addWidget(self.lbl_box_pad_val)
         typo_layout.addLayout(pad_row)
-        typo_layout.addLayout(stroke_row)
 
         # YouTube SEO Chapters checkbox
         chap_row = QHBoxLayout()
-        self.chk_chapters = QCheckBox("Auto-Generate YouTube Chapters (Timestamps .txt for Description SEO)")
+        self.chk_chapters = QCheckBox("Auto-Generate YouTube Chapters (.txt)")
+        self.chk_chapters.setToolTip("Auto-Generate YouTube Chapters (Timestamps .txt for Description SEO)")
         self.chk_chapters.setChecked(True)
         self.btn_clear_completed = QPushButton("Clear Completed")
         self.btn_clear_completed.setObjectName("ghostButton")
@@ -1348,8 +1353,15 @@ class StudioView(QWidget):
             self._font_size = 56
 
         self.slider_font_size.setValue(self._font_size)
+        if hasattr(self, "slider_stroke"):
+            self.slider_stroke.blockSignals(True)
+            self.slider_stroke.setValue(int(round(self._stroke_thickness / 0.8)))
+            self.slider_stroke.blockSignals(False)
+            self.lbl_stroke_val.setText(f"{self._stroke_thickness:.1f} px")
         self.btn_color_swatch.setStyleSheet(f"background-color: {self._font_color}; border: 1.5px solid #334155; border-radius: 5px;")
         self.btn_hl_swatch.setStyleSheet(f"background-color: {self._highlight_color}; border: 1.5px solid #334155; border-radius: 5px;")
+        if hasattr(self, "btn_bg_swatch"):
+            self.btn_bg_swatch.setStyleSheet(f"background-color: {self._bg_color}; border: 1.5px solid #334155; border-radius: 5px;")
         self._update_caption_preview()
 
     def _on_bg_style_changed(self, idx: int) -> None:
@@ -1979,10 +1991,12 @@ class StudioView(QWidget):
             "Video Files (*.mp4 *.mov *.mkv *.avi *.webm);;All Files (*.*)",
         )
         if files:
-            self._interview_clip_paths = files
+            self._interview_clip_paths = [Path(f) for f in files]
             self.edit_interview_clips.setText(f"{len(files)} interview clip(s) selected")
 
     def _on_scan_youtube_clicked(self) -> None:
+        if getattr(self, "_scan_worker", None) is not None and self._scan_worker.isRunning():
+            return
         url = self.edit_youtube_link.text().strip()
         if not url:
             QMessageBox.warning(self, "Video Link Required", "Please enter a valid YouTube or video URL to scan.")
@@ -2008,7 +2022,7 @@ class StudioView(QWidget):
         from ui.workers.interview_scan_worker import InterviewScanWorker
         api_key = os.getenv("GEMINI_API_KEY")
         filter_mode = "all" if getattr(self, "chk_interview_relax_filter", None) and self.chk_interview_relax_filter.isChecked() else "strict"
-        self._scan_worker = InterviewScanWorker(url=url, api_key=api_key, filter_mode=filter_mode)
+        self._scan_worker = InterviewScanWorker(url=url, api_key=api_key, filter_mode=filter_mode, parent=self)
         self._scan_worker.progress.connect(self._on_interview_scan_progress)
         self._scan_worker.status_message.connect(self._on_interview_scan_status_message)
         self._scan_worker.scan_finished.connect(self._on_interview_scan_finished)
@@ -2033,9 +2047,16 @@ class StudioView(QWidget):
         self._scanned_interview_segments = segments
         self._interview_source_video = video_path
         self._interview_clip_paths = [Path(video_path)]
-        self.btn_review_interview_clips.setEnabled(True)
+        self.btn_review_interview_clips.setEnabled(bool(segments))
 
         v_name = Path(video_path).name
+        if not segments:
+            self.edit_interview_clips.setText(f"0 man-to-man interview clips • {v_name}")
+            self.lbl_interview_scan_status.setText("⚠️ No man-to-man interview clips detected (toggle 'Include all scenes' to inspect all)")
+            self.lbl_status.setText(f"No strict man-to-man interview clips found in {v_name}")
+            self.interview_segments_scanned.emit(video_path, segments)
+            return
+
         summary_text = f"✓ {len(segments)} segment(s) detected • {v_name}"
         self.edit_interview_clips.setText(summary_text)
         self.lbl_interview_scan_status.setText(f"✓ Found {len(segments)} interview segment(s)")
@@ -2179,6 +2200,8 @@ class StudioView(QWidget):
     get_config = get_render_config
 
     def _start_render(self) -> None:
+        if getattr(self, "_worker", None) is not None and self._worker.isRunning():
+            return
         audio_text = self.edit_audio.text().strip()
         from services.character_matcher import natural_sort_key
         raw_parts = [p.strip() for p in audio_text.split(";") if p.strip()]
@@ -2418,4 +2441,7 @@ class StudioView(QWidget):
 
     def _on_render_error(self, err_msg: str) -> None:
         self.btn_start.setEnabled(True)
-        self.lbl_status.setText(f"✗ Render Failed: {err_msg[:60]}...")
+        self.lbl_status.setText(f"✗ Render Failed: {err_msg[:60]}")
+        self.lbl_status.setToolTip(err_msg)
+        if "cancel" not in err_msg.lower():
+            QMessageBox.critical(self, "Render Failed", err_msg)

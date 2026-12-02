@@ -20,6 +20,7 @@ from __future__ import annotations
 import sqlite3
 import json
 import logging
+import threading
 from pathlib import Path
 from contextlib import contextmanager
 from typing import Generator
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS transcriptions (
     full_text     TEXT    NOT NULL,
     segments_json TEXT    NOT NULL,                     -- JSON array of segment dicts
     model_used    TEXT,                                 -- e.g. 'small', 'medium'
+    task          TEXT    NOT NULL DEFAULT 'transcribe',-- 'transcribe' | 'translate'
     created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 """
@@ -184,8 +186,13 @@ _ALL_DDL = [
     _DDL_SCENE_MATCH_CACHE,
     _DDL_SCENE_MATCH_CACHE_IDX,
     _DDL_INTERVIEW_CANDIDATES_CACHE,
+]
+
+_POST_MIGRATION_DDL = [
     _DDL_INTERVIEW_CANDIDATES_CACHE_IDX,
 ]
+
+_DB_INIT_LOCK = threading.Lock()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -197,12 +204,11 @@ def _get_db_path() -> Path:
 
 
 def _open_connection(db_path: Path) -> sqlite3.Connection:
-    """Open a WAL-mode SQLite connection with sensible defaults."""
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    """Open a SQLite connection with busy_timeout and foreign keys enabled."""
+    conn = sqlite3.connect(str(db_path), timeout=10.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row          # row["column"] syntax
-    conn.execute("PRAGMA journal_mode=WAL")  # concurrent readers
+    conn.execute("PRAGMA busy_timeout=5000") # wait up to 5s on lock before failing
     conn.execute("PRAGMA foreign_keys=ON")   # enforce FK constraints
-    conn.execute("PRAGMA busy_timeout=5000") # wait up to 5s on lock
     return conn
 
 
@@ -236,24 +242,35 @@ def init_db() -> None:
 
     Safe to call multiple times (uses CREATE IF NOT EXISTS).
     """
-    db_path = _get_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    logger.info("Initialising database at: %s", db_path)
+    with _DB_INIT_LOCK:
+        db_path = _get_db_path()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        logger.info("Initialising database at: %s", db_path)
 
-    with get_connection() as conn:
-        for statement in _ALL_DDL:
-            conn.execute(statement)
-        # Check and migrate filter_version column if missing in older database files
-        try:
-            cursor = conn.execute("PRAGMA table_info(interview_candidates_cache)")
-            columns = [row["name"] for row in cursor.fetchall()]
-            if columns and "filter_version" not in columns:
-                conn.execute("ALTER TABLE interview_candidates_cache ADD COLUMN filter_version TEXT NOT NULL DEFAULT 'v1'")
-        except Exception as exc:
-            logger.debug("Migration check for interview_candidates_cache: %s", exc)
-        conn.commit()
+        with get_connection() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError as exc:
+                logger.warning("Could not enable WAL mode: %s", exc)
+            for statement in _ALL_DDL:
+                conn.execute(statement)
+            # Run schema migrations BEFORE creating indexes on migrated columns
+            for tbl, col, col_def in [
+                ("interview_candidates_cache", "filter_version", "TEXT NOT NULL DEFAULT 'v1'"),
+                ("transcriptions", "task", "TEXT NOT NULL DEFAULT 'transcribe'"),
+            ]:
+                try:
+                    cursor = conn.execute(f"PRAGMA table_info({tbl})")
+                    columns = [row["name"] for row in cursor.fetchall()]
+                    if columns and col not in columns:
+                        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {col_def}")
+                except Exception as exc:
+                    logger.warning("Migration check for %s.%s failed: %s", tbl, col, exc)
+            for statement in _POST_MIGRATION_DDL:
+                conn.execute(statement)
+            conn.commit()
 
-    logger.info("Database ready.")
+        logger.info("Database ready.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -348,6 +365,7 @@ def insert_transcription(
     segments_json: str,
     language: str | None = None,
     model_used: str | None = None,
+    task: str = "transcribe",
 ) -> int:
     """Store a Whisper transcription result and return its id."""
     if project_id is None:
@@ -355,25 +373,35 @@ def insert_transcription(
     with get_connection() as conn:
         cur = conn.execute(
             """INSERT INTO transcriptions
-               (project_id, audio_hash, full_text, segments_json, language, model_used)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (project_id, audio_hash, full_text, segments_json, language, model_used),
+               (project_id, audio_hash, full_text, segments_json, language, model_used, task)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (project_id, audio_hash, full_text, segments_json, language, model_used, task),
         )
         conn.commit()
         return cur.lastrowid  # type: ignore[return-value]
 
 
-def get_cached_transcription(audio_hash: str) -> sqlite3.Row | None:
+def get_cached_transcription(
+    audio_hash: str,
+    task: str | None = None,
+    model_used: str | None = None,
+) -> sqlite3.Row | None:
     """
-    Look up a previously stored transcription by audio file hash.
+    Look up a previously stored transcription by audio file hash (and optionally task/model).
+    Uses deterministic ordering by id DESC.
+    """
+    query = "SELECT * FROM transcriptions WHERE audio_hash = ?"
+    params: list[object] = [audio_hash]
+    if task is not None:
+        query += " AND task = ?"
+        params.append(task)
+    if model_used is not None:
+        query += " AND model_used = ?"
+        params.append(model_used)
+    query += " ORDER BY id DESC LIMIT 1"
 
-    This avoids re-running Whisper on the same audio file.
-    """
     with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM transcriptions WHERE audio_hash = ? ORDER BY created_at DESC LIMIT 1",
-            (audio_hash,),
-        ).fetchone()
+        return conn.execute(query, tuple(params)).fetchone()
 
 
 def get_cached_scene_match(
@@ -389,7 +417,7 @@ def get_cached_scene_match(
         return conn.execute(
             """SELECT * FROM scene_match_cache
                WHERE voiceover_hash = ? AND video_hash = ? AND template_mode = ?
-               ORDER BY created_at DESC LIMIT 1""",
+               ORDER BY id DESC LIMIT 1""",
             (voiceover_hash, video_hash, template_mode),
         ).fetchone()
 
@@ -416,7 +444,7 @@ def insert_scene_match_cache(
 def get_cached_interview_candidates(
     video_hash: str,
     filter_mode: str = "strict",
-    filter_version: str = "v2_strict_twoperson",
+    filter_version: str = "v3_strict_man_to_man",
 ) -> sqlite3.Row | None:
     """
     Fetch cached interview segment candidates for given video hash, filter mode, and filter version.
@@ -427,7 +455,7 @@ def get_cached_interview_candidates(
         return conn.execute(
             """SELECT * FROM interview_candidates_cache
                WHERE video_hash = ? AND filter_mode = ? AND filter_version = ?
-               ORDER BY created_at DESC LIMIT 1""",
+               ORDER BY id DESC LIMIT 1""",
             (video_hash, filter_mode, filter_version),
         ).fetchone()
 
@@ -437,7 +465,7 @@ def insert_interview_candidates_cache(
     segments_json: str,
     filter_mode: str = "strict",
     model_used: str = "",
-    filter_version: str = "v2_strict_twoperson",
+    filter_version: str = "v3_strict_man_to_man",
 ) -> int:
     """Store scanned interview candidate segments in persistent SQLite cache with filter versioning."""
     with get_connection() as conn:

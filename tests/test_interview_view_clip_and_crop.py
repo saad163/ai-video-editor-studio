@@ -659,3 +659,56 @@ def test_dialog_framing_presets_and_unclipped_layout(qtbot, sample_segments):
     assert dlg.spin_crop_right.value() == 0
 
 
+def test_preview_video_widget_mask_cuts_outside_and_resets(qtbot, sample_segments):
+    """
+    Verify setting Top/Left/Right/Bottom physically crops the displayed QImage in
+    VideoPreviewCanvas to ONLY the selected inner area (cutting outside video) and
+    Reset Full Frame restores the full uncropped frame.
+    """
+    from PySide6.QtGui import QImage, QColor
+
+    dlg = InterviewSelectorDialog(
+        source_video="C:/videos/test.mp4",
+        segments=sample_segments,
+    )
+    qtbot.addWidget(dlg)
+    dlg.show()
+
+    # Load a synthetic 1920x1080 frame with red outer border and green center
+    frame_img = QImage(1920, 1080, QImage.Format_RGB32)
+    frame_img.fill(QColor(255, 0, 0))  # Outer region = red
+    for y in range(55, 1080 - 60):
+        for x in range(90, 1920 - 90):
+            frame_img.setPixelColor(x, y, QColor(0, 255, 0))  # Inner region = green
+    dlg.video_widget.set_frame_image(frame_img)
+
+    # Initially full frame: displays 1920x1080
+    assert dlg.video_widget.get_active_crop_rect() == QRect(0, 0, 1920, 1080)
+    disp_full = dlg.video_widget.get_displayed_image()
+    assert disp_full is not None
+    assert (disp_full.width(), disp_full.height()) == (1920, 1080)
+    assert "1920×1080 (Full Frame)" in dlg.lbl_crop_summary.text()
+
+    # Set 4-side crop via spinboxes: 1920 - 90 - 90 = 1740, 1080 - 55 - 60 = 965
+    dlg.spin_crop_left.setValue(90)
+    dlg.spin_crop_right.setValue(90)
+    dlg.spin_crop_top.setValue(55)
+    dlg.spin_crop_bottom.setValue(60)
+
+    assert "1740×965 (Cropped)" in dlg.lbl_crop_summary.text()
+    assert dlg.video_widget.get_active_crop_rect() == QRect(90, 55, 1740, 965)
+    disp_cropped = dlg.video_widget.get_displayed_image()
+    assert disp_cropped is not None
+    assert (disp_cropped.width(), disp_cropped.height()) == (1740, 965)
+    # Corner pixel of cropped preview must be green (red outside region completely cut away)
+    assert disp_cropped.pixelColor(0, 0) == QColor(0, 255, 0)
+
+    # Reset Full Frame restores uncropped 1920x1080 preview
+    dlg.btn_reset_crop.click()
+    assert dlg.video_widget.get_active_crop_rect() == QRect(0, 0, 1920, 1080)
+    disp_reset = dlg.video_widget.get_displayed_image()
+    assert disp_reset is not None
+    assert (disp_reset.width(), disp_reset.height()) == (1920, 1080)
+    assert "1920×1080 (Full Frame)" in dlg.lbl_crop_summary.text()
+
+

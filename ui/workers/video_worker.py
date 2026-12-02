@@ -202,6 +202,7 @@ class VideoRenderWorker(QThread):
                     box_padding=self.box_padding,
                     generate_chapters=self.generate_chapters,
                     gemini_api_key=self.gemini_api_key if self.gemini_api_key is not None else cfg.gemini_api_key,
+                    transition_sfx=self.transition_sfx,
                 )
                 compiler = EpisodeCompiler(
                     config=compile_cfg,
@@ -213,6 +214,7 @@ class VideoRenderWorker(QThread):
                 )
                 res = compiler.compile()
                 if self._is_cancelled or res is None:
+                    self._emit_error("Render cancelled by user.")
                     return
                 self.token_stats = res.token_stats
                 self.token_usage_updated.emit(res.token_stats)
@@ -265,6 +267,7 @@ class VideoRenderWorker(QThread):
                 )
                 res = compiler.compile()
                 if self._is_cancelled or res is None:
+                    self._emit_error("Render cancelled by user.")
                     return
                 self._emit_success(str(res.output_path))
                 return
@@ -288,6 +291,8 @@ class VideoRenderWorker(QThread):
             self._emit_audio_progress(10)
 
             if self._is_cancelled:
+                update_project_status(project_id, "cancelled")
+                self._emit_error("Render cancelled by user.")
                 return
 
             def _audio_cb(pct: float) -> None:
@@ -295,12 +300,14 @@ class VideoRenderWorker(QThread):
 
             transcriber = TranscriptionService()
             self._emit_audio_progress(25)
-            self.status_message.emit("Transcribing audio into timestamped segments (English)...")
+            lang_l = str(self.language or "en").lower()
+            whisper_lang = "ur" if ("ur" in lang_l or "اردو" in str(self.language)) else (lang_l[:2] if len(lang_l) >= 2 else "en")
+            self.status_message.emit(f"Transcribing audio into timestamped segments ({whisper_lang})...")
 
             result: TranscriptionResult = transcriber.transcribe(
                 self.audio_path,
                 project_id=project_id,
-                language="en",
+                language=whisper_lang,
                 task="transcribe",
                 word_timestamps=self.word_highlight,
                 chunk_subtitles=True,
@@ -476,6 +483,8 @@ class VideoRenderWorker(QThread):
                 total_video_duration += slot.duration
 
             if self._is_cancelled:
+                update_project_status(project_id, "cancelled")
+                self._emit_error("Render cancelled by user.")
                 return
 
             # ── Step 5: Final Concatenation & Subtitle Burn-In ─────────────────
@@ -524,7 +533,13 @@ class VideoRenderWorker(QThread):
                 resolution=self.resolution,
             )
 
-            # Clean up temporary sfx audio files
+            # Clean up temporary sfx audio files and intermediate clip chunks
+            try:
+                import shutil
+                if clips_dir.exists():
+                    shutil.rmtree(clips_dir, ignore_errors=True)
+            except Exception:
+                pass
             if sfx_track_tmp and sfx_track_tmp.exists():
                 sfx_track_tmp.unlink(missing_ok=True)
             if mixed_audio_tmp and mixed_audio_tmp.exists():
@@ -587,7 +602,7 @@ class VideoRenderWorker(QThread):
             img_list = [p for p in self.images_dir.rglob("*") if p.is_file() and is_image_file(p)][:24]
             if img_list:
                 indexer = ImageSemanticIndexer(
-                    gemini_api_key=cfg.gemini_api_key,
+                    gemini_api_key=self.gemini_api_key if self.gemini_api_key is not None else cfg.gemini_api_key,
                     project_id=project_id,
                     project_title=self.project_title,
                 )
@@ -633,6 +648,8 @@ class VideoRenderWorker(QThread):
             alignment=self.alignment,
             vertical_margin=self.vertical_margin,
             resolution=self.resolution,
+            gemini_api_key=self.gemini_api_key if self.gemini_api_key is not None else cfg.gemini_api_key,
+            ensure_english=True,
         )
 
         for part_idx, part_audio in enumerate(self.audio_paths):
@@ -649,10 +666,12 @@ class VideoRenderWorker(QThread):
                 self._emit_audio_progress(min(global_audio_pct, 100))
 
             # Transcribe this audio part
+            lang_l = str(self.language or "en").lower()
+            whisper_lang = "ur" if ("ur" in lang_l or "اردو" in str(self.language)) else (lang_l[:2] if len(lang_l) >= 2 else "en")
             result: TranscriptionResult = transcriber.transcribe(
                 part_audio,
                 project_id=project_id,
-                language="en",
+                language=whisper_lang,
                 task="transcribe",
                 word_timestamps=self.word_highlight,
                 chunk_subtitles=True,

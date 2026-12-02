@@ -24,6 +24,7 @@ Key Protections & Features:
 from __future__ import annotations
 import logging
 import re
+import threading
 import time
 import math
 import concurrent.futures
@@ -61,6 +62,7 @@ _CACHED_WORKING_MODELS: dict[str, str] = {}
 
 # Session cache of models that returned 404 / not found / daily quota exhaustion to avoid re-probing across batches
 _SESSION_UNAVAILABLE_MODELS: set[str] = set()
+_RESOLVER_LOCK = threading.Lock()
 
 
 class DailyQuotaExhaustedError(RuntimeError):
@@ -346,9 +348,15 @@ def generate_content_with_fallback(
             model = genai.GenerativeModel(model_name, generation_config=generation_config)
 
             def _call_model():
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(model.generate_content, contents)
+                executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                future = executor.submit(model.generate_content, contents)
+                try:
                     return future.result(timeout=timeout)
+                except (concurrent.futures.TimeoutError, TimeoutError):
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
+                finally:
+                    executor.shutdown(wait=False)
 
             # Execute with automatic rate-limit backoff on the active model (max 30s delay)
             response = execute_with_rate_limit_retry(
@@ -428,9 +436,15 @@ def generate_content_with_fallback(
             model = genai.GenerativeModel(model_name, generation_config=generation_config)
 
             def _call_discovered():
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(model.generate_content, contents)
+                executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                future = executor.submit(model.generate_content, contents)
+                try:
                     return future.result(timeout=timeout)
+                except (concurrent.futures.TimeoutError, TimeoutError):
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
+                finally:
+                    executor.shutdown(wait=False)
 
             response = execute_with_rate_limit_retry(
                 _call_discovered,

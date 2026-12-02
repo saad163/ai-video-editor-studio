@@ -20,9 +20,10 @@ from PySide6.QtGui import (
     QBrush,
     QFont,
     QCursor,
+    QImage,
+    QRegion,
 )
-from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
-from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink, QVideoFrame
 from PySide6.QtWidgets import (
     QDialog,
     QVBoxLayout,
@@ -224,8 +225,8 @@ class CropOverlayWidget(QWidget):
             return 0, 0
         clamped_x = max(vr.left(), min(vr.right(), pos.x()))
         clamped_y = max(vr.top(), min(vr.bottom(), pos.y()))
-        norm_x = (clamped_x - vr.left()) / vr.width()
-        norm_y = (clamped_y - vr.top()) / vr.height()
+        norm_x = (clamped_x - vr.left()) / max(1, vr.width() - 1)
+        norm_y = (clamped_y - vr.top()) / max(1, vr.height() - 1)
         src_x = int(round(norm_x * self.source_width))
         src_y = int(round(norm_y * self.source_height))
         return max(0, min(self.source_width, src_x)), max(0, min(self.source_height, src_y))
@@ -343,6 +344,7 @@ class CropOverlayWidget(QWidget):
             self._drag_start_crops = None
             self.unsetCursor()
             self.update()
+            self.cropChanged.emit(self.crop_top, self.crop_bottom, self.crop_left, self.crop_right)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -417,6 +419,25 @@ class CropOverlayWidget(QWidget):
         self.update()
         self.cropChanged.emit(self.crop_top, self.crop_bottom, self.crop_left, self.crop_right)
 
+    def _get_cropped_viewport_rect(self) -> QRect:
+        """Compute the centered aspect-ratio rect for the cropped output dimensions."""
+        w = max(1, self.width())
+        h = max(1, self.height())
+        cw = max(64, self.source_width - self.crop_left - self.crop_right)
+        ch = max(64, self.source_height - self.crop_top - self.crop_bottom)
+        ar = cw / ch
+        if (w / h) > ar:
+            vh = h
+            vw = int(round(vh * ar))
+            vx = (w - vw) // 2
+            vy = 0
+        else:
+            vw = w
+            vh = int(round(vw / ar))
+            vx = 0
+            vy = (h - vh) // 2
+        return QRect(vx, vy, max(1, vw), max(1, vh))
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -425,22 +446,45 @@ class CropOverlayWidget(QWidget):
         cr = self.get_crop_screen_rect()
 
         is_cropped = (self.crop_top > 0 or self.crop_bottom > 0 or self.crop_left > 0 or self.crop_right > 0)
+        cw = max(64, self.source_width - self.crop_left - self.crop_right)
+        ch = max(64, self.source_height - self.crop_top - self.crop_bottom)
 
-        # Opaque cut matte on areas outside crop rectangle:
-        # Ensures only the selected screen area is visible and outside is immediately cut away
-        cut_color = QColor(6, 6, 10, 248) if is_cropped else QColor(0, 0, 0, 0)
-        # Top mask
-        if cr.top() > vr.top():
-            p.fillRect(QRect(vr.left(), vr.top(), vr.width(), cr.top() - vr.top()), cut_color)
-        # Bottom mask
-        if cr.bottom() < vr.bottom():
-            p.fillRect(QRect(vr.left(), cr.bottom(), vr.width(), vr.bottom() - cr.bottom()), cut_color)
-        # Left mask
-        if cr.left() > vr.left():
-            p.fillRect(QRect(vr.left(), cr.top(), cr.left() - vr.left(), cr.height()), cut_color)
-        # Right mask
-        if cr.right() < vr.right():
-            p.fillRect(QRect(cr.right(), cr.top(), vr.right() - cr.right(), cr.height()), cut_color)
+        # When cropped and not actively dragging, VideoPreviewCanvas already displays ONLY
+        # the cropped interior region scaled to fit; draw clean frame border + readout pill.
+        if is_cropped and self._drag_mode is None:
+            view_rect = self._get_cropped_viewport_rect().adjusted(1, 1, -2, -2)
+            p.setPen(QPen(QColor("#38BDF8"), 2, Qt.SolidLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(view_rect)
+
+            pill_text = f"✂ CROPPED PREVIEW: {cw} × {ch} (OUTSIDE CUT)"
+            p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+            text_rect = p.fontMetrics().boundingRect(pill_text)
+            pill_w = text_rect.width() + 20
+            pill_h = text_rect.height() + 8
+            pill_x = view_rect.center().x() - pill_w // 2
+            pill_y = view_rect.top() + 8
+
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(18, 18, 22, 230))
+            p.drawRoundedRect(pill_x, pill_y, pill_w, pill_h, 5, 5)
+            p.setPen(QColor("#38BDF8"))
+            p.drawText(QRect(pill_x, pill_y, pill_w, pill_h), Qt.AlignCenter, pill_text)
+            p.end()
+            return
+
+        # Opaque cut matte on areas outside crop rectangle during drag selection
+        cut_color = QColor(9, 9, 13, 255) if is_cropped else QColor(0, 0, 0, 0)
+        outer = self.rect()
+        if is_cropped:
+            if cr.top() > outer.top():
+                p.fillRect(QRect(outer.left(), outer.top(), outer.width(), cr.top() - outer.top()), cut_color)
+            if cr.bottom() < outer.bottom():
+                p.fillRect(QRect(outer.left(), cr.bottom() + 1, outer.width(), outer.bottom() - cr.bottom()), cut_color)
+            if cr.left() > outer.left():
+                p.fillRect(QRect(outer.left(), cr.top(), cr.left() - outer.left(), cr.height()), cut_color)
+            if cr.right() < outer.right():
+                p.fillRect(QRect(cr.right() + 1, cr.top(), outer.right() - cr.right(), cr.height()), cut_color)
 
         # Draw Crop Rectangle Border
         border_pen = QPen(QColor("#38BDF8") if is_cropped else QColor("#FB923C"), 2, Qt.SolidLine)
@@ -448,7 +492,7 @@ class CropOverlayWidget(QWidget):
         p.setBrush(Qt.NoBrush)
         p.drawRect(cr)
 
-        # Draw Rule-of-Thirds Guide Lines (subtle dashed guide lines inside crop box)
+        # Draw Rule-of-Thirds Guide Lines
         guide_pen = QPen(QColor(255, 255, 255, 45), 1, Qt.DashLine)
         p.setPen(guide_pen)
         w3 = cr.width() / 3.0
@@ -480,8 +524,6 @@ class CropOverlayWidget(QWidget):
             p.drawRect(px - hs2, py - hs2, handle_size, handle_size)
 
         # Draw Dimension & Mode Pill
-        cw = max(64, self.source_width - self.crop_left - self.crop_right)
-        ch = max(64, self.source_height - self.crop_top - self.crop_bottom)
         pill_text = f"✂ KEPT SCREEN AREA: {cw} × {ch} (OUTSIDE CUT)" if is_cropped else f"Full Frame: {cw} × {ch}"
         p.setFont(QFont("Segoe UI", 9, QFont.Bold))
         text_rect = p.fontMetrics().boundingRect(pill_text)
@@ -501,9 +543,91 @@ class CropOverlayWidget(QWidget):
         p.end()
 
 
+class VideoPreviewCanvas(QWidget):
+    """
+    QVideoSink-backed preview canvas that renders decoded QVideoFrames and physically
+    crops away everything outside (crop_top, crop_bottom, crop_left, crop_right)
+    when crop margins are active, scaling only the cropped interior region to fit.
+    """
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._frame_image: Optional[QImage] = None
+        self._source_dims: tuple[int, int] = (1920, 1080)
+        self._crop: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._show_full_frame: bool = False
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+
+    def set_source_dimensions(self, width: int, height: int) -> None:
+        self._source_dims = (max(64, int(width)), max(64, int(height)))
+        self.update()
+
+    def set_crop(self, top: int, bottom: int, left: int, right: int) -> None:
+        self._crop = (max(0, int(top)), max(0, int(bottom)), max(0, int(left)), max(0, int(right)))
+        self.update()
+
+    def set_show_full_frame(self, show_full: bool) -> None:
+        self._show_full_frame = bool(show_full)
+        self.update()
+
+    def set_video_frame(self, frame: QVideoFrame) -> None:
+        if frame is not None and frame.isValid():
+            img = frame.toImage()
+            if not img.isNull():
+                self._frame_image = img
+                self.update()
+
+    def set_frame_image(self, img: QImage) -> None:
+        if img is not None and not img.isNull():
+            self._frame_image = img
+            self.update()
+
+    def get_active_crop_rect(self) -> QRect:
+        """Return the exact source pixel QRect currently kept in the preview."""
+        if self._frame_image is not None and not self._frame_image.isNull():
+            sw, sh = self._frame_image.width(), self._frame_image.height()
+        else:
+            sw, sh = self._source_dims
+        t, b, l, r = self._crop
+        if t == 0 and b == 0 and l == 0 and r == 0:
+            return QRect(0, 0, sw, sh)
+        # Scale crop margins proportionally if frame image resolution differs from source_dims
+        ref_w, ref_h = self._source_dims
+        if sw != ref_w or sh != ref_h:
+            l = int(round(l * sw / max(1, ref_w)))
+            r = int(round(r * sw / max(1, ref_w)))
+            t = int(round(t * sh / max(1, ref_h)))
+            b = int(round(b * sh / max(1, ref_h)))
+        cw = max(16, sw - l - r)
+        ch = max(16, sh - t - b)
+        x = max(0, min(l, sw - cw))
+        y = max(0, min(t, sh - ch))
+        return QRect(x, y, min(cw, sw - x), min(ch, sh - y))
+
+    def get_displayed_image(self) -> Optional[QImage]:
+        """Return the exact QImage rendered to screen (cropped interior only when active)."""
+        if self._frame_image is None or self._frame_image.isNull():
+            return None
+        t, b, l, r = self._crop
+        if (t > 0 or b > 0 or l > 0 or r > 0) and not self._show_full_frame:
+            return self._frame_image.copy(self.get_active_crop_rect())
+        return self._frame_image
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#09090D"))
+        img = self.get_displayed_image()
+        if img is not None and not img.isNull():
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            scaled = img.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            x = (self.width() - scaled.width()) // 2
+            y = (self.height() - scaled.height()) // 2
+            p.drawImage(x, y, scaled)
+        p.end()
+
+
 class VideoPreviewCropContainer(QFrame):
-    """Container holding QVideoWidget and CropOverlayWidget stacked together."""
-    def __init__(self, video_widget: QVideoWidget, overlay: CropOverlayWidget, parent=None):
+    """Container holding VideoPreviewCanvas and CropOverlayWidget stacked together."""
+    def __init__(self, video_widget: VideoPreviewCanvas, overlay: CropOverlayWidget, parent=None):
         super().__init__(parent)
         self.video_widget = video_widget
         self.overlay = overlay
@@ -512,6 +636,14 @@ class VideoPreviewCropContainer(QFrame):
         self.setMinimumHeight(240)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setStyleSheet("background-color: #09090D; border: 1.5px solid #2C2C35; border-radius: 8px;")
+        self.overlay.cropChanged.connect(lambda *_args: self.sync_video_mask())
+
+    def sync_video_mask(self) -> None:
+        """Update VideoPreviewCanvas crop rect so only the selected interior region is displayed."""
+        t, b, l, r = self.overlay.get_crop()
+        self.video_widget.set_source_dimensions(self.overlay.source_width, self.overlay.source_height)
+        self.video_widget.set_show_full_frame(self.overlay._drag_mode is not None)
+        self.video_widget.set_crop(t, b, l, r)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -519,6 +651,7 @@ class VideoPreviewCropContainer(QFrame):
         self.video_widget.setGeometry(0, 0, w, h)
         self.overlay.setGeometry(0, 0, w, h)
         self.overlay.raise_()
+        self.sync_video_mask()
 
 
 class _RowControls:
@@ -591,8 +724,14 @@ class InterviewSelectorDialog(QDialog):
         self._audio.setVolume(0.85)
 
         self.setWindowTitle("🎬 Interview Clip Selection, Trimming & Crop Studio")
-        self.resize(1440, 840)
-        self.setMinimumSize(1200, 680)
+        from PySide6.QtWidgets import QApplication
+        screen = QApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            self.resize(min(1380, max(980, avail.width() - 40)), min(780, max(580, avail.height() - 40)))
+        else:
+            self.resize(1360, 780)
+        self.setMinimumSize(960, 580)
         self.setStyleSheet("""
             QDialog {
                 background-color: #0F0F13;
@@ -965,10 +1104,11 @@ class InterviewSelectorDialog(QDialog):
         preview_header.addWidget(self.lbl_preview_clip_range)
         right_layout.addLayout(preview_header)
 
-        # Video Player Canvas + Stacked Interactive Crop Overlay
-        self.video_widget = QVideoWidget()
-        self.video_widget.setStyleSheet("background-color: #000000; border-radius: 6px;")
-        self._player.setVideoOutput(self.video_widget)
+        # Video Player Canvas (QVideoSink-backed) + Stacked Interactive Crop Overlay
+        self.video_widget = VideoPreviewCanvas()
+        self._video_sink = QVideoSink(self)
+        self._video_sink.videoFrameChanged.connect(self.video_widget.set_video_frame)
+        self._player.setVideoSink(self._video_sink)
 
         self.crop_overlay = CropOverlayWidget()
         self.crop_overlay.cropChanged.connect(self._on_crop_overlay_changed)
@@ -1481,6 +1621,8 @@ class InterviewSelectorDialog(QDialog):
         self.spin_crop_right.blockSignals(False)
 
         self.crop_overlay.set_crop(top, bottom, left, right)
+        self.video_container.sync_video_mask()
+        self.video_container.sync_video_mask()
         self._update_crop_summary_label()
 
     def _on_crop_spinbox_changed(self) -> None:
@@ -1513,6 +1655,7 @@ class InterviewSelectorDialog(QDialog):
             row.crop_left = actual_left
             row.crop_right = actual_right
 
+        self.video_container.sync_video_mask()
         self._update_crop_summary_label()
 
     def _on_crop_overlay_changed(self, top: int, bottom: int, left: int, right: int) -> None:
@@ -1538,6 +1681,7 @@ class InterviewSelectorDialog(QDialog):
             row.crop_left = left
             row.crop_right = right
 
+        self.video_container.sync_video_mask()
         self._update_crop_summary_label()
 
     def _apply_framing_preset(self, preset: str) -> None:
@@ -1777,7 +1921,35 @@ class InterviewSelectorDialog(QDialog):
         self._apply_scene_filter(checked)
 
     def _apply_scene_filter(self, show_all: bool) -> None:
-        """Apply active scene filter based on interview framing confidence."""
+        """Apply active scene filter based on interview framing confidence without corrupting active edits."""
+        # Persist active row crop values before rebuilding rows
+        if self._active_preview_row_idx is not None and self._active_preview_row_idx < len(self._rows):
+            active_r = self._rows[self._active_preview_row_idx]
+            active_r.crop_top = self.spin_crop_top.value()
+            active_r.crop_bottom = self.spin_crop_bottom.value()
+            active_r.crop_left = self.spin_crop_left.value()
+            active_r.crop_right = self.spin_crop_right.value()
+        for r in self._rows:
+            self._prev_confirmed_map[r.segment.segment_id] = TrimmedInterviewClip(
+                segment_id=r.segment.segment_id,
+                source_video=self.source_video,
+                trim_start_sec=r.spin_start.value(),
+                trim_end_sec=r.spin_end.value(),
+                duration_sec=max(0.0, r.spin_end.value() - r.spin_start.value()),
+                target_start_sec=r.spin_target.value(),
+                target_end_sec=r.spin_target.value() + max(0.0, r.spin_end.value() - r.spin_start.value()),
+                label=r.segment.label,
+                speaker=getattr(r.segment, "speaker", "Speaker"),
+                transcript=getattr(r.segment, "transcript", ""),
+                is_selected=r.chk_include.isChecked(),
+                crop_top=r.crop_top,
+                crop_bottom=r.crop_bottom,
+                crop_left=r.crop_left,
+                crop_right=r.crop_right,
+            )
+
+        self._active_preview_row_idx = None
+
         if show_all:
             self.segments = list(self._all_segments)
         else:
@@ -1804,9 +1976,11 @@ class InterviewSelectorDialog(QDialog):
         self._update_summary_and_validation()
 
     def _release_player(self) -> None:
-        """Properly stop playback on Windows."""
+        """Properly stop playback and release Windows file handles."""
         try:
             self._player.stop()
+            self._player.setSource(QUrl())
+            self._player.setVideoSink(None)
         except Exception:
             pass
 

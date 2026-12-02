@@ -380,8 +380,10 @@ class HybridMediaMixer:
             if video_subclips:
                 subclip = video_subclips[vid_idx % len(video_subclips)]
                 vpath, s_start, s_end = subclip
-                # If slot_dur differs from default slice, adjust s_end cleanly
-                actual_end = min(s_start + slot_dur, s_end + slot_dur)
+                # Clamp actual_end to valid source range (or s_start + slot_dur when source has room)
+                actual_end = min(s_start + slot_dur, max(s_end, s_start + min(slot_dur, s_end - s_start)))
+                if s_end > s_start and (s_end - s_start) < slot_dur:
+                    actual_end = s_end
 
                 slots.append(VisualSlot(
                     slot_index=idx,

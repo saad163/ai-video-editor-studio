@@ -172,7 +172,13 @@ class EpisodeCompiler:
                 self._emit_audio_progress(int(pct * 100))
 
             raw_lang = self.config.narration_language or self.config.language or "ur"
-            lang_code = "ur" if ("ur" in str(raw_lang).lower() or "اردو" in str(raw_lang)) else "en"
+            raw_lang_l = str(raw_lang).lower()
+            if "ur" in raw_lang_l or "اردو" in str(raw_lang):
+                lang_code = "ur"
+            elif raw_lang_l in ("en", "english"):
+                lang_code = "en"
+            else:
+                lang_code = raw_lang_l[:2] if len(raw_lang_l) >= 2 else "en"
 
             transcriber = TranscriptionService()
             result: TranscriptionResult = transcriber.transcribe(
@@ -349,22 +355,32 @@ class EpisodeCompiler:
             self._emit_status("Assigning optimal non-repeating scenes via SmartSceneMatcher...")
 
             is_urdu = ("ur" in lang_code.lower() or "اردو" in lang_code)
+            effective_gemini_key = self.config.gemini_api_key if self.config.gemini_api_key is not None else cfg.gemini_api_key
             req_gemini = getattr(self.config, "require_gemini", None)
             if req_gemini is not None:
                 strict_gemini = req_gemini
             elif is_urdu:
                 strict_gemini = True
-            elif self.config.gemini_api_key == "":
+            elif not effective_gemini_key:
                 strict_gemini = False
             else:
                 strict_gemini = True
 
             matcher = SmartSceneMatcher(
-                gemini_api_key=self.config.gemini_api_key,
+                gemini_api_key=effective_gemini_key,
                 strict_mode=strict_gemini,
             )
             vo_hash = getattr(result, "audio_hash", None)
-            vid_hash = all_scenes[0].video_hash if all_scenes else None
+            if all_scenes:
+                import hashlib
+                unique_hashes = sorted({s.video_hash for s in all_scenes if s.video_hash})
+                vid_hash = (
+                    unique_hashes[0]
+                    if len(unique_hashes) == 1
+                    else hashlib.sha256(":".join(unique_hashes).encode("utf-8")).hexdigest()
+                )
+            else:
+                vid_hash = None
 
             matched_chunks = matcher.match_scenes(
                 chunks=chunks,
@@ -393,13 +409,19 @@ class EpisodeCompiler:
                     logger.warning("Failed to record API usage in database: %s", db_err)
 
 
-            # Strict consecutive anti-repetition guard
+            # Strict consecutive anti-repetition guard (check both previous and next chunk)
             for i in range(1, len(matched_chunks)):
                 prev_s = matched_chunks[i - 1].matched_scene
                 curr_s = matched_chunks[i].matched_scene
+                next_s = matched_chunks[i + 1].matched_scene if (i + 1) < len(matched_chunks) else None
                 if prev_s and curr_s and (prev_s.video_path == curr_s.video_path and prev_s.start_sec == curr_s.start_sec):
-                    # Pick an alternate scene from pool
-                    alt_candidates = [s for s in all_scenes if s.start_sec != prev_s.start_sec or s.video_path != prev_s.video_path]
+                    alt_candidates = [
+                        s for s in all_scenes
+                        if (s.start_sec != prev_s.start_sec or s.video_path != prev_s.video_path)
+                        and (next_s is None or s.start_sec != next_s.start_sec or s.video_path != next_s.video_path)
+                    ]
+                    if not alt_candidates:
+                        alt_candidates = [s for s in all_scenes if s.start_sec != prev_s.start_sec or s.video_path != prev_s.video_path]
                     if alt_candidates:
                         matched_chunks[i].matched_scene = alt_candidates[i % len(alt_candidates)]
 
@@ -502,34 +524,34 @@ class EpisodeCompiler:
                 except Exception as sfx_err:
                     logger.warning("Could not apply transition SFX: %s; proceeding with clean audio.", sfx_err)
 
-            concatenate_clips(
-                clip_paths=clip_paths,
-                audio_path=effective_audio,
-                output_path=output_path,
-                subtitle_path=ass_path,
-                resolution=self.config.resolution,
-                progress_cb=_burn_cb,
-            )
-
-            # ── Step 8: Final Verification & Storage Cleanup ──────────────────
-            probe = probe_media(output_path)
-            elapsed = time.perf_counter() - t_start
-            update_project_status(project_id, "completed")
-
-            # Clean up intermediate render chunks to keep disk space minimal
             try:
-                import shutil
-                if clips_dir.exists():
-                    shutil.rmtree(clips_dir, ignore_errors=True)
-                    logger.info("Cleaned up intermediate subclip chunks: %s", clips_dir)
-                if ass_path.exists():
-                    ass_path.unlink(missing_ok=True)
-                if sfx_track_tmp and sfx_track_tmp.exists():
-                    sfx_track_tmp.unlink(missing_ok=True)
-                if mixed_audio_tmp and mixed_audio_tmp.exists():
-                    mixed_audio_tmp.unlink(missing_ok=True)
-            except Exception as clean_err:
-                logger.warning("Could not clean up intermediate render files: %s", clean_err)
+                concatenate_clips(
+                    clip_paths=clip_paths,
+                    audio_path=effective_audio,
+                    output_path=output_path,
+                    subtitle_path=ass_path,
+                    resolution=self.config.resolution,
+                    progress_cb=_burn_cb,
+                )
+
+                # ── Step 8: Final Verification & Storage Cleanup ──────────────
+                probe = probe_media(output_path)
+                elapsed = time.perf_counter() - t_start
+                update_project_status(project_id, "done")
+            finally:
+                # Always clean up intermediate render chunks, even on error or cancel
+                try:
+                    import shutil
+                    if clips_dir.exists():
+                        shutil.rmtree(clips_dir, ignore_errors=True)
+                    if ass_path.exists():
+                        ass_path.unlink(missing_ok=True)
+                    if sfx_track_tmp and sfx_track_tmp.exists():
+                        sfx_track_tmp.unlink(missing_ok=True)
+                    if mixed_audio_tmp and mixed_audio_tmp.exists():
+                        mixed_audio_tmp.unlink(missing_ok=True)
+                except Exception as clean_err:
+                    logger.warning("Could not clean up intermediate render files: %s", clean_err)
 
             self._emit_render_progress(100)
             self._emit_status(

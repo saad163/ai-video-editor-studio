@@ -18,7 +18,10 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
+
+import cv2
+import numpy as np
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +67,26 @@ class Scene:
         return f"Scene {self.scene_index:03d} [{self.start_sec:.1f}s - {self.end_sec:.1f}s ({self.duration_sec:.1f}s)]"
 
 
+_FACE_CASCADE = None
+
+
+def _get_face_cascade():
+    """Lazily load OpenCV Haar frontal face cascade if available."""
+    global _FACE_CASCADE
+    if _FACE_CASCADE is not None:
+        return _FACE_CASCADE
+    try:
+        cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        if cascade_path.is_file():
+            clf = cv2.CascadeClassifier(str(cascade_path))
+            if not clf.empty():
+                _FACE_CASCADE = clf
+                return _FACE_CASCADE
+    except Exception:
+        pass
+    return None
+
+
 def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rembg_session: Any = None) -> dict[str, Any]:
     """
     Evaluate human / face presence and interview-style framing in a video frame.
@@ -81,7 +104,18 @@ def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rem
       - human_coverage (float): Estimated human body coverage.
     """
     if frame_bgr is None or not hasattr(frame_bgr, "shape") or len(frame_bgr.shape) < 2:
-        return {"is_interview": False, "score": 0.0, "face_count": 0, "face_coverage": 0.0, "human_coverage": 0.0}
+        return {
+            "is_interview": False,
+            "is_two_person": False,
+            "is_speaker": False,
+            "score": 0.0,
+            "face_count": 0,
+            "face_coverage": 0.0,
+            "human_coverage": 0.0,
+            "face_centers_norm": [],
+            "has_left_speaker": False,
+            "has_right_speaker": False,
+        }
 
     # Resize to standardized evaluation resolution for high speed
     eval_w, eval_h = 320, 180
@@ -115,9 +149,36 @@ def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rem
                         "center": (x + bw // 2, cy),
                     })
 
+    # 2b. Optional Haar frontal face detection merged with non-overlapping skin candidates
+    clf = _get_face_cascade()
+    if clf is not None:
+        try:
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            haar_faces = clf.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(20, 20))
+            for (hx, hy, hw, hh) in haar_faces:
+                hcx, hcy = int(hx + hw // 2), int(hy + hh // 2)
+                if hcy > int(eval_h * 0.85):
+                    continue
+                # Only add if it doesn't overlap an existing candidate center
+                if not any(abs(hcx - f["center"][0]) < max(20, hw // 2) and abs(hcy - f["center"][1]) < max(20, hh // 2) for f in face_candidates):
+                    face_candidates.append({
+                        "bbox": (int(hx), int(hy), int(hw), int(hh)),
+                        "area": float(hw * hh),
+                        "aspect": float(hh) / max(1, int(hw)),
+                        "center": (hcx, hcy),
+                    })
+        except Exception:
+            pass
+
     face_count = len(face_candidates)
     total_face_area = sum(f["area"] for f in face_candidates)
     face_coverage = total_face_area / total_px
+    face_centers_norm = [
+        (round(f["center"][0] / eval_w, 3), round(f["center"][1] / eval_h, 3))
+        for f in face_candidates
+    ]
+    has_left_speaker = any(cx < 0.44 for cx, _ in face_centers_norm)
+    has_right_speaker = any(cx > 0.56 for cx, _ in face_centers_norm)
 
     # 3. Neural person matting verification if rembg_session provided
     human_coverage = 0.0
@@ -175,6 +236,9 @@ def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rem
         "face_count": face_count,
         "face_coverage": round(float(face_coverage), 4),
         "human_coverage": round(float(human_coverage), 4),
+        "face_centers_norm": face_centers_norm,
+        "has_left_speaker": has_left_speaker,
+        "has_right_speaker": has_right_speaker,
     }
 
 
@@ -268,58 +332,59 @@ class SceneDetectorService:
         if extract_keyframes:
             frames_dir.mkdir(parents=True, exist_ok=True)
 
-        for idx, (start_time, end_time) in enumerate(scene_list, start=1):
-            start_s = start_time.get_seconds()
-            end_s = end_time.get_seconds()
-            dur_s = end_s - start_s
+        try:
+            for idx, (start_time, end_time) in enumerate(scene_list, start=1):
+                start_s = start_time.get_seconds()
+                end_s = end_time.get_seconds()
+                dur_s = end_s - start_s
 
-            keyframe_path: Optional[Path] = None
+                keyframe_path: Optional[Path] = None
 
-            if extract_keyframes and cap and cap.isOpened():
-                # Target middle frame of the scene for best representation
-                mid_sec = start_s + (dur_s / 2.0)
-                mid_frame = int(mid_sec * fps)
-                cap.set(cv2.CAP_PROP_POS_FRAMES, mid_frame)
-                ret, frame = cap.read()
-                if ret and frame is not None:
-                    kf_file = frames_dir / f"scene_{idx:03d}_{mid_sec:.1f}s.jpg"
-                    # Save keyframe at standard 720p/1080p preview resolution
-                    cv2.imwrite(str(kf_file), frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                    keyframe_path = kf_file
+                if extract_keyframes and cap and cap.isOpened():
+                    # Target middle frame of the scene for best representation
+                    mid_sec = start_s + (dur_s / 2.0)
+                    mid_frame = int(mid_sec * fps)
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, mid_frame)
+                    ret, frame = cap.read()
+                    if ret and frame is not None:
+                        kf_file = frames_dir / f"scene_{idx:03d}_{mid_sec:.1f}s.jpg"
+                        # Save keyframe at standard 720p/1080p preview resolution
+                        cv2.imwrite(str(kf_file), frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                        keyframe_path = kf_file
 
-            # Save to SQLite
-            db_scene_id = insert_scene(
-                video_hash=video_hash,
-                video_path=str(video_path),
-                scene_index=idx,
-                start_sec=start_s,
-                end_sec=end_s,
-                duration_sec=dur_s,
-                keyframe_path=str(keyframe_path) if keyframe_path else None,
-                scene_description=f"Episode scene {idx} ({dur_s:.1f}s)",
-                project_id=project_id,
-            )
-
-            scenes.append(
-                Scene(
-                    scene_id=db_scene_id,
+                # Save to SQLite
+                db_scene_id = insert_scene(
                     video_hash=video_hash,
-                    video_path=video_path,
+                    video_path=str(video_path),
                     scene_index=idx,
                     start_sec=start_s,
                     end_sec=end_s,
                     duration_sec=dur_s,
-                    keyframe_path=keyframe_path,
-                    description=f"Episode scene {idx} ({dur_s:.1f}s)",
-                    used_count=0,
+                    keyframe_path=str(keyframe_path) if keyframe_path else None,
+                    scene_description=f"Episode scene {idx} ({dur_s:.1f}s)",
+                    project_id=project_id,
                 )
-            )
 
-            if progress_cb:
-                progress_cb((idx / len(scene_list)))
+                scenes.append(
+                    Scene(
+                        scene_id=db_scene_id,
+                        video_hash=video_hash,
+                        video_path=video_path,
+                        scene_index=idx,
+                        start_sec=start_s,
+                        end_sec=end_s,
+                        duration_sec=dur_s,
+                        keyframe_path=keyframe_path,
+                        description=f"Episode scene {idx} ({dur_s:.1f}s)",
+                        used_count=0,
+                    )
+                )
 
-        if cap:
-            cap.release()
+                if progress_cb:
+                    progress_cb((idx / len(scene_list)))
+        finally:
+            if cap:
+                cap.release()
 
         # Record media asset in DB
         if project_id and not asset_hash_exists(video_hash):
@@ -330,6 +395,8 @@ class SceneDetectorService:
                 media_type="video",
                 duration_sec=video.duration.get_seconds(),
             )
+
+        return scenes
 
     def filter_interview_scenes(
         self,

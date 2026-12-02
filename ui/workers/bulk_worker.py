@@ -298,6 +298,12 @@ class BulkQueueWorker(QThread):
                     transcription=result,
                 )
 
+                if not visual_slots:
+                    raise RuntimeError(
+                        "No usable visual media (images or videos) found for this bulk job. "
+                        "Ensure the Assets folder contains valid image or video files."
+                    )
+
                 total_segs = len(visual_slots)
                 for i, slot in enumerate(visual_slots):
                     if self._is_cancelled:
@@ -328,6 +334,8 @@ class BulkQueueWorker(QThread):
                     self.job_progress.emit(row_idx, min(clip_pct, 85), f"Rendering clip {i + 1}/{total_segs}...")
 
                 if self._is_cancelled:
+                    update_project_status(project_id, "cancelled")
+                    self.job_failed.emit(row_idx, "Cancelled by user.")
                     break
 
                 # ── Step 4: Concatenation & Subtitle Burn-In ───────────────────
@@ -346,6 +354,15 @@ class BulkQueueWorker(QThread):
                     total_duration=total_audio_dur,
                     resolution=job.resolution,
                 )
+
+                try:
+                    import shutil
+                    if clips_dir.exists():
+                        shutil.rmtree(clips_dir, ignore_errors=True)
+                    if ass_path.exists():
+                        ass_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
                 elapsed = time.perf_counter() - t_start
                 update_project_status(project_id, "done")

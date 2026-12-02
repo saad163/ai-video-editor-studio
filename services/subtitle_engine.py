@@ -105,19 +105,20 @@ def to_ass_color(color_input: str, alpha: int = 0) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _to_ass_time(seconds: float) -> str:
-    """Convert seconds (float) to ASS timestamp format H:MM:SS.cc"""
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = seconds % 60
-    return f"{h}:{m:02}:{s:05.2f}"
+    """Convert seconds (float) to ASS timestamp format H:MM:SS.cc with safe rollover."""
+    total_cs = int(round(max(0.0, float(seconds)) * 100))
+    total_s, cs = divmod(total_cs, 100)
+    h, rem = divmod(total_s, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02}:{s:02}.{cs:02}"
 
 
 def _to_srt_time(seconds: float) -> str:
-    """Convert seconds to SRT timestamp format HH:MM:SS,mmm"""
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    ms = int(round((seconds - int(seconds)) * 1000))
+    """Convert seconds to SRT timestamp format HH:MM:SS,mmm with safe rollover."""
+    total_ms = int(round(max(0.0, float(seconds)) * 1000))
+    total_s, ms = divmod(total_ms, 1000)
+    h, rem = divmod(total_s, 3600)
+    m, s = divmod(rem, 60)
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
@@ -227,27 +228,105 @@ URDU_TO_ENGLISH_FALLBACK: dict[str, str] = {
 }
 
 
+_NON_LATIN_RE = re.compile(
+    r"[\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF\u0600-\u06FF\u0750-\u077F"
+    r"\u08A0-\u08FF\u0900-\u097F\u0E00-\u0E7F\u3040-\u30FF\u4E00-\u9FFF"
+    r"\uAC00-\uD7AF\uFB50-\uFDFF\uFE70-\uFEFF]"
+)
+
+
 def has_non_latin_script(text: str) -> bool:
-    """Detect if string contains Arabic/Urdu, Devanagari, Cyrillic, CJK, etc."""
-    return bool(re.search(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\u0900-\u097F\u4E00-\u9FFF\u0400-\u04FF]", text))
+    """Detect if string contains Arabic/Urdu, Devanagari, Cyrillic, CJK, Kana, Hangul, Hebrew, Thai, Greek."""
+    return bool(_NON_LATIN_RE.search(text))
 
 
 def has_non_latin_script_in_segments(segments: Sequence[TranscriptionSegment]) -> bool:
-    """Check if any segment in the collection contains non-Latin or Arabic/Urdu script."""
-    return any(has_non_latin_script(s.text) for s in segments)
+    """Check if any segment (text or word-level tokens) contains non-Latin or Arabic/Urdu script."""
+    for s in segments:
+        if has_non_latin_script(s.text):
+            return True
+        for w in (getattr(s, "words", None) or []):
+            if has_non_latin_script(getattr(w, "word", "")):
+                return True
+    return False
 
 
 def sanitize_english_text(text: str) -> str:
     """Strictly strip any non-Latin or Arabic/Urdu characters and normalize whitespace."""
-    # Strip any Urdu/Arabic/non-Latin scripts
-    cleaned = re.sub(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF\u0900-\u097F\u4E00-\u9FFF\u0400-\u04FF]", "", text)
+    cleaned = _NON_LATIN_RE.sub("", text)
     # Collapse duplicate whitespace
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    # Drop pure punctuation leftovers with no alphanumeric characters
+    if cleaned and not re.search(r"[A-Za-z0-9]", cleaned):
+        return ""
     return cleaned
 
 
+def enforce_non_overlapping_cues(segments: list[TranscriptionSegment]) -> list[TranscriptionSegment]:
+    """
+    Guarantee strictly non-overlapping subtitle cues (next.start >= prev.end)
+    and merge/deduplicate simultaneous or back-to-back identical lines.
+    At most ONE subtitle cue is ever active at any timestamp.
+    """
+    if not segments:
+        return []
+
+    ordered = sorted(segments, key=lambda s: (max(0.0, float(s.start)), max(0.0, float(s.end))))
+    result: list[TranscriptionSegment] = []
+
+    for seg in ordered:
+        start_t = max(0.0, float(seg.start))
+        end_t = max(start_t + 0.05, float(seg.end))
+        text = seg.text.strip()
+        if not text:
+            continue
+
+        if result:
+            prev = result[-1]
+            # Merge/skip duplicate or near-duplicate overlapping cues
+            if text.lower() == prev.text.lower() and start_t <= prev.end + 0.15:
+                result[-1] = TranscriptionSegment(
+                    start=prev.start,
+                    end=max(prev.end, end_t),
+                    text=prev.text,
+                    words=prev.words or getattr(seg, "words", []),
+                    avg_logprob=prev.avg_logprob,
+                    no_speech_prob=prev.no_speech_prob,
+                )
+                continue
+
+            # Clamp earlier cue's end_sec so it never overlaps next.start_sec
+            if prev.end > start_t:
+                clamped_prev_end = round(start_t, 3)
+                if clamped_prev_end - prev.start < 0.10:
+                    # Previous cue was completely overlapped/subsumed; replace it
+                    result.pop()
+                else:
+                    result[-1] = TranscriptionSegment(
+                        start=prev.start,
+                        end=clamped_prev_end,
+                        text=prev.text,
+                        words=prev.words,
+                        avg_logprob=prev.avg_logprob,
+                        no_speech_prob=prev.no_speech_prob,
+                    )
+
+        result.append(
+            TranscriptionSegment(
+                start=round(start_t, 3),
+                end=round(end_t, 3),
+                text=text,
+                words=getattr(seg, "words", []) or [],
+                avg_logprob=getattr(seg, "avg_logprob", 0.0),
+                no_speech_prob=getattr(seg, "no_speech_prob", 0.0),
+            )
+        )
+
+    return result
+
+
 def _sanitize_segment_list(segments: list[TranscriptionSegment]) -> list[TranscriptionSegment]:
-    """Sanitize segment text, clamp timestamps, and deduplicate consecutive identical lines."""
+    """Sanitize segment text, clamp timestamps, deduplicate, and enforce zero overlap."""
     sanitized: list[TranscriptionSegment] = []
     prev_text = ""
     for s in segments:
@@ -258,18 +337,26 @@ def _sanitize_segment_list(segments: list[TranscriptionSegment]) -> list[Transcr
         if clean_text.lower() == prev_text.lower():
             continue
         start_t = max(0.0, s.start)
-        end_t = max(start_t + 0.3, s.end)
+        end_t = max(start_t + 0.2, s.end)
+        sanitized_words = []
+        for w in (getattr(s, "words", None) or []):
+            w_clean = sanitize_english_text(getattr(w, "word", ""))
+            if w_clean:
+                sanitized_words.append(
+                    type(w)(word=w_clean, start=w.start, end=w.end, probability=getattr(w, "probability", 1.0))
+                )
         sanitized.append(
             TranscriptionSegment(
                 start=start_t,
                 end=end_t,
                 text=clean_text,
-                words=s.words,
+                words=sanitized_words,
                 avg_logprob=s.avg_logprob,
                 no_speech_prob=s.no_speech_prob,
             )
         )
         prev_text = clean_text
+    return enforce_non_overlapping_cues(sanitized)
     return sanitized
 
 
@@ -303,7 +390,13 @@ def _translate_segments_with_gemini(
         timeout=45.0,
     )
 
-    data = json.loads(resp.text)
+    raw_text = (resp.text or "").strip()
+    if "```json" in raw_text:
+        raw_text = raw_text.split("```json", 1)[1].split("```", 1)[0].strip()
+    elif "```" in raw_text:
+        raw_text = raw_text.split("```", 1)[1].split("```", 1)[0].strip()
+
+    data = json.loads(raw_text)
     mapping = {item["i"]: item["text"] for item in data if "i" in item and "text" in item}
 
     translated = []
@@ -349,6 +442,17 @@ def translate_and_sanitize_to_english(
             try:
                 translated = _translate_segments_with_gemini(segments, api_key, source_language)
                 if translated and len(translated) == len(segments):
+                    # Retry any individual segments that still contain non-Latin script
+                    leftover_idxs = [i for i, seg in enumerate(translated) if has_non_latin_script(seg.text)]
+                    if leftover_idxs:
+                        try:
+                            retry_input = [segments[i] for i in leftover_idxs]
+                            retried = _translate_segments_with_gemini(retry_input, api_key, source_language)
+                            for pos, orig_i in enumerate(leftover_idxs):
+                                if pos < len(retried) and not has_non_latin_script(retried[pos].text):
+                                    translated[orig_i] = retried[pos]
+                        except Exception:
+                            pass
                     return _sanitize_segment_list(translated)
             except Exception as e:
                 logger.warning("Gemini subtitle translation failed (%s), falling back to offline translator", e)
@@ -377,7 +481,8 @@ def translate_and_sanitize_to_english(
         eng_words = []
         for word in s.text.split():
             clean_w = word.strip("،؛؟۔.,!?:;")
-            punct = word[len(clean_w):] if len(word) > len(clean_w) else ""
+            trailing = word[len(word.rstrip("،؛؟۔.,!?:;")):]
+            punct = trailing if all(ch in ".,!?:;" for ch in trailing) else ""
             if clean_w in URDU_TO_ENGLISH_FALLBACK:
                 eng_words.append(URDU_TO_ENGLISH_FALLBACK[clean_w] + punct)
             else:
@@ -517,6 +622,11 @@ class SubtitleEngine:
                 source_language=transcription.language or "ur",
                 audio_path=getattr(transcription, "audio_path", None),
             )
+        if do_english:
+            # Final ironclad English-only gate: strip any remaining non-Latin chars & drop empty cues
+            segments = _sanitize_segment_list(list(segments))
+        else:
+            segments = enforce_non_overlapping_cues(list(segments))
 
         content = self._build_ass(segments)
         output_path.write_text(content, encoding="utf-8-sig")
@@ -546,6 +656,11 @@ class SubtitleEngine:
                 source_language=transcription.language or "ur",
                 audio_path=getattr(transcription, "audio_path", None),
             )
+        if do_english:
+            # Final ironclad English-only gate: strip any remaining non-Latin chars & drop empty cues
+            segments = _sanitize_segment_list(list(segments))
+        else:
+            segments = enforce_non_overlapping_cues(list(segments))
 
         lines: list[str] = []
         for idx, seg in enumerate(segments, start=1):
@@ -597,11 +712,13 @@ class SubtitleEngine:
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
         ]
-        prev_end = 0.0
-        for seg in segments:
-            # Strictly prevent timestamp overlap across dialogue events
-            start_t = max(seg.start, prev_end)
-            end_t = max(seg.end, start_t + 0.4)
+        safe_segments = enforce_non_overlapping_cues(list(segments))
+        for idx, seg in enumerate(safe_segments):
+            start_t = max(0.0, seg.start)
+            next_start = safe_segments[idx + 1].start if (idx + 1) < len(safe_segments) else None
+            end_t = max(seg.end, start_t + 0.1)
+            if next_start is not None and end_t > next_start:
+                end_t = max(start_t + 0.05, next_start)
 
             text = self._segment_to_ass_text(seg)
             if not text.strip():
@@ -610,7 +727,6 @@ class SubtitleEngine:
             lines.append(
                 f"Dialogue: 0,{_to_ass_time(start_t)},{_to_ass_time(end_t)},Default,,0,0,0,,{text}"
             )
-            prev_end = end_t
 
         return "\n".join(lines)
 
@@ -631,7 +747,10 @@ class SubtitleEngine:
         for word_obj in seg.words:
             duration_cs = int(round((word_obj.end - word_obj.start) * 100))
             duration_cs = max(duration_cs, 1)
-            word_text = word_obj.word.replace("{", "\\{").replace("}", "\\}")
+            raw_w = sanitize_english_text(word_obj.word) if self.ensure_english else word_obj.word
+            if not raw_w.strip():
+                continue
+            word_text = raw_w.replace("{", "(").replace("}", ")")
             parts.append(f"{{\\k{duration_cs}}}{word_text.strip()}")
         return " ".join(parts)
 

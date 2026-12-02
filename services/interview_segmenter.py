@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
+import threading
 from pathlib import Path
 from typing import Optional, Callable
 import numpy as np
@@ -26,22 +28,25 @@ _TEMP_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("U2NET_HOME", str(_TEMP_MODELS_DIR))
 
 _REMBG_SESSION = None
+_REMBG_LOCK = threading.Lock()
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 
 def get_rembg_session():
-    """Lazily initialize and cache the rembg u2net_human_seg session."""
+    """Lazily initialize and cache the rembg u2net_human_seg session (thread-safe)."""
     global _REMBG_SESSION
-    if _REMBG_SESSION is not None:
-        return _REMBG_SESSION
+    with _REMBG_LOCK:
+        if _REMBG_SESSION is not None:
+            return _REMBG_SESSION
 
-    try:
-        import rembg
-        logger.info("Initializing neural person segmentation session (u2net_human_seg)...")
-        _REMBG_SESSION = rembg.new_session("u2net_human_seg")
-        return _REMBG_SESSION
-    except Exception as exc:
-        logger.warning("Could not initialize rembg session: %s", exc)
-        return None
+        try:
+            import rembg
+            logger.info("Initializing neural person segmentation session (u2net_human_seg)...")
+            _REMBG_SESSION = rembg.new_session("u2net_human_seg")
+            return _REMBG_SESSION
+        except Exception as exc:
+            logger.warning("Could not initialize rembg session: %s", exc)
+            return None
 
 
 def generate_person_mask_video(
@@ -97,6 +102,10 @@ def generate_person_mask_video(
         "-"
     ]
 
+    # Ensure even dimensions for libx264/yuv420p compatibility
+    target_width = max(64, int(target_width) - (int(target_width) % 2))
+    target_height = max(64, int(target_height) - (int(target_height) % 2))
+
     # 2. Start FFmpeg writer process encoding mask frames into MP4
     write_cmd = [
         _ff(),
@@ -116,11 +125,24 @@ def generate_person_mask_video(
     frame_size = target_width * target_height * 3
     total_frames = max(1, int(round(duration_sec * fps)))
 
+    read_proc = None
+    write_proc = None
     try:
-        read_proc = subprocess.Popen(read_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        write_proc = subprocess.Popen(write_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        read_proc = subprocess.Popen(
+            read_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW
+        )
+        write_proc = subprocess.Popen(
+            write_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW
+        )
     except Exception as exc:
         logger.error("Failed to start FFmpeg pipes for segmentation: %s", exc)
+        for p in (read_proc, write_proc):
+            if p is not None:
+                try:
+                    p.kill()
+                    p.wait(timeout=3)
+                except Exception:
+                    pass
         return None
 
     frame_idx = 0
@@ -140,15 +162,17 @@ def generate_person_mask_video(
             # Convert raw bytes to PIL Image
             frame_img = Image.frombytes("RGB", (target_width, target_height), raw_frame)
 
-            # Generate alpha mask using neural segmentation
+            # Generate alpha mask using neural segmentation (force 8-bit grayscale "L")
             mask_img = rembg.remove(frame_img, session=session, only_mask=True)
+            if hasattr(mask_img, "convert") and getattr(mask_img, "mode", "L") != "L":
+                mask_img = mask_img.convert("L")
             mask_arr = np.array(mask_img)
 
             # Apply morphological edge feathering / Gaussian blur for natural hair/shoulder blending
             if mask_arr.ndim == 2:
                 feathered = cv2.GaussianBlur(mask_arr, (5, 5), 0)
             else:
-                feathered = mask_arr
+                feathered = mask_arr[:, :, 0]
 
             mask_bytes = feathered.tobytes()
             last_mask_bytes = mask_bytes
@@ -169,13 +193,23 @@ def generate_person_mask_video(
     finally:
         if read_proc.stdout:
             read_proc.stdout.close()
-        read_proc.wait()
+        try:
+            read_proc.wait(timeout=10)
+        except Exception:
+            read_proc.kill()
 
         if write_proc.stdin:
             write_proc.stdin.close()
-        write_proc.wait()
+        try:
+            write_proc.wait(timeout=15)
+        except Exception:
+            write_proc.kill()
 
-    if output_mask_path.exists() and output_mask_path.stat().st_size > 500:
+    if (
+        write_proc.returncode == 0
+        and output_mask_path.exists()
+        and output_mask_path.stat().st_size > 500
+    ):
         logger.info(
             "Person segmentation completed (%d frames): %s (%.1f KB)",
             frame_idx,
@@ -184,5 +218,9 @@ def generate_person_mask_video(
         )
         return output_mask_path
     else:
-        logger.warning("Segmentation output mask was empty or missing: %s", output_mask_path)
+        logger.warning("Segmentation output mask failed or was empty (rc=%s): %s", write_proc.returncode, output_mask_path)
+        try:
+            output_mask_path.unlink(missing_ok=True)
+        except Exception:
+            pass
         return None

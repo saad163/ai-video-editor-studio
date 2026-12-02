@@ -342,3 +342,151 @@ def test_studio_view_sfx_controls_state_and_config(qapp):
     full_cfg = view.get_config()
     assert "transition_sfx" in full_cfg
     assert full_cfg["transition_sfx"]["enabled"] is True
+
+
+def test_mixed_english_urdu_and_word_highlight_zero_urdu_leak(tmp_path):
+    """
+    Verify mixed English+Urdu segments, standalone Urdu segments, and word-level
+    karaoke tokens produce 100% English-only ASS & SRT with zero Urdu characters.
+    """
+    from services.transcriber import TranscriptionSegment, TranscriptionResult, WordTimestamp
+    from services.subtitle_engine import SubtitleEngine, has_non_latin_script
+
+    mixed_seg = TranscriptionSegment(
+        start=0.0,
+        end=4.0,
+        text="Prince William from London\nبھائی جانتی ہے",
+        words=[
+            WordTimestamp(word="Prince", start=0.0, end=0.5),
+            WordTimestamp(word="William", start=0.5, end=1.0),
+            WordTimestamp(word="بھائی", start=1.0, end=1.5),
+            WordTimestamp(word="جانتی", start=1.5, end=2.0),
+        ],
+    )
+    pure_urdu_seg = TranscriptionSegment(
+        start=4.5,
+        end=7.5,
+        text="یہ سب کچھ غیر متوقع تھا",
+        words=[WordTimestamp(word="غیر", start=4.5, end=5.0)],
+    )
+    res = TranscriptionResult(
+        audio_path=tmp_path / "vo.mp3",
+        audio_hash="h_mix",
+        language="en",  # Even if Whisper tagged as 'en', mixed Urdu must still be purged
+        full_text="Prince William from London",
+        segments=[mixed_seg, pure_urdu_seg],
+        model_used="small",
+        elapsed_seconds=0.1,
+    )
+
+    eng = SubtitleEngine(word_highlight=True, ensure_english=True)
+    ass_path = tmp_path / "strict_en.ass"
+    srt_path = tmp_path / "strict_en.srt"
+
+    eng.generate_ass(res, ass_path, ensure_english=True)
+    eng.generate_srt(res, srt_path, ensure_english=True)
+
+    ass_txt = ass_path.read_text(encoding="utf-8-sig")
+    srt_txt = srt_path.read_text(encoding="utf-8")
+
+    assert "Prince" in ass_txt
+    assert "William" in ass_txt
+    assert not has_non_latin_script(ass_txt)
+    assert not has_non_latin_script(srt_txt)
+    assert "بھائی" not in ass_txt and "جانتی" not in ass_txt
+    assert "بھائی" not in srt_txt and "جانتی" not in srt_txt
+
+
+def test_ffmpeg_commands_include_sn_to_strip_soft_subtitles(tmp_path):
+    """Verify concatenate_clips, lossless_concat_videos, and extract_subclip pass -sn."""
+    from unittest.mock import patch, MagicMock
+    from core.ffmpeg_wrapper import concatenate_clips, lossless_concat_videos, extract_subclip
+
+    clip1 = tmp_path / "c1.mp4"
+    clip2 = tmp_path / "c2.mp4"
+    vo = tmp_path / "vo.wav"
+    for f in (clip1, clip2, vo):
+        f.write_bytes(b"\x00" * 100)
+
+    captured_cmds = []
+
+    def fake_run(cmd, total_duration, label="", progress_cb=None):
+        captured_cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"\x00" * 100)
+
+    mock_probe = MagicMock(duration=5.0, width=1920, height=1080, has_audio=True)
+
+    with patch("core.ffmpeg_wrapper._run_with_progress", side_effect=fake_run), \
+         patch("core.ffmpeg_wrapper.probe_media", return_value=mock_probe):
+        extract_subclip(clip1, 0.0, 4.0, tmp_path / "sub.mp4", allow_stream_copy=True)
+        concatenate_clips([clip1, clip2], vo, tmp_path / "final.mp4")
+        lossless_concat_videos([clip1, clip2], tmp_path / "merged.mp4")
+
+    assert len(captured_cmds) == 3
+    for cmd in captured_cmds:
+        assert "-sn" in cmd
+
+
+def test_no_overlapping_or_double_subtitle_cues_in_ass_and_srt(tmp_path):
+    """
+    Verify overlapping/simultaneous cues and duplicate lines are clamped/merged so
+    ASS and SRT files have strictly non-overlapping timestamps (start[i+1] >= end[i]).
+    """
+    from services.transcriber import TranscriptionSegment, TranscriptionResult
+    from services.subtitle_engine import SubtitleEngine
+
+    segs = [
+        TranscriptionSegment(start=0.0, end=5.0, text="unauthorized schedules and pressure", words=[]),
+        TranscriptionSegment(start=2.5, end=6.0, text="Prince William arrived from London to", words=[]),
+        TranscriptionSegment(start=6.0, end=8.0, text="Prince William arrived from London to", words=[]),
+        TranscriptionSegment(start=7.5, end=10.0, text="attend the royal ceremony", words=[]),
+    ]
+    res = TranscriptionResult(
+        audio_path=tmp_path / "vo.mp3",
+        audio_hash="h_overlap",
+        language="en",
+        full_text="test",
+        segments=segs,
+        model_used="small",
+        elapsed_seconds=0.1,
+    )
+
+    eng = SubtitleEngine(ensure_english=True)
+    ass_path = tmp_path / "non_overlap.ass"
+    srt_path = tmp_path / "non_overlap.srt"
+    eng.generate_ass(res, ass_path)
+    eng.generate_srt(res, srt_path)
+
+    # Parse ASS Dialogue start/end times
+    ass_lines = [l for l in ass_path.read_text(encoding="utf-8-sig").splitlines() if l.startswith("Dialogue:")]
+    assert len(ass_lines) == 3  # Duplicate cue merged
+
+    def _parse_ass_sec(ts: str) -> float:
+        h, m, s = ts.split(":")
+        return int(h) * 3600 + int(m) * 60 + float(s)
+
+    parsed_ass = []
+    for l in ass_lines:
+        parts = l.split(",", 9)
+        parsed_ass.append((_parse_ass_sec(parts[1]), _parse_ass_sec(parts[2]), parts[9]))
+
+    for i in range(len(parsed_ass) - 1):
+        assert parsed_ass[i + 1][0] >= parsed_ass[i][1], f"ASS overlap between {parsed_ass[i]} and {parsed_ass[i+1]}"
+
+    # Parse SRT timestamps and verify identical non-overlapping boundaries
+    srt_blocks = [b.strip() for b in srt_path.read_text(encoding="utf-8").split("\n\n") if b.strip()]
+    assert len(srt_blocks) == 3
+
+    def _parse_srt_sec(ts: str) -> float:
+        hms, ms = ts.split(",")
+        h, m, s = hms.split(":")
+        return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+    parsed_srt = []
+    for blk in srt_blocks:
+        t_line = blk.splitlines()[1]
+        s_str, e_str = t_line.split(" --> ")
+        parsed_srt.append((_parse_srt_sec(s_str), _parse_srt_sec(e_str)))
+
+    for i in range(len(parsed_srt) - 1):
+        assert parsed_srt[i + 1][0] >= parsed_srt[i][1], f"SRT overlap between {parsed_srt[i]} and {parsed_srt[i+1]}"

@@ -29,13 +29,17 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
@@ -175,20 +179,24 @@ def resolve_ffmpeg() -> tuple[str, Optional[str]]:
 # Cache resolved paths — only find them once per session
 _FFMPEG_BIN: Optional[str] = None
 _FFPROBE_BIN: Optional[str] = None
+_BIN_LOCK = threading.Lock()
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 
 def _ff() -> str:
     global _FFMPEG_BIN, _FFPROBE_BIN
-    if _FFMPEG_BIN is None:
-        _FFMPEG_BIN, _FFPROBE_BIN = resolve_ffmpeg()
-    return _FFMPEG_BIN
+    with _BIN_LOCK:
+        if _FFMPEG_BIN is None:
+            _FFMPEG_BIN, _FFPROBE_BIN = resolve_ffmpeg()
+        return _FFMPEG_BIN
 
 
 def _ffprobe() -> Optional[str]:
     global _FFMPEG_BIN, _FFPROBE_BIN
-    if _FFMPEG_BIN is None:
-        _FFMPEG_BIN, _FFPROBE_BIN = resolve_ffmpeg()
-    return _FFPROBE_BIN
+    with _BIN_LOCK:
+        if _FFMPEG_BIN is None:
+            _FFMPEG_BIN, _FFPROBE_BIN = resolve_ffmpeg()
+        return _FFPROBE_BIN
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -670,37 +678,43 @@ def build_background_filter(
 # ─────────────────────────────────────────────────────────────────────────────
 
 _NVENC_AVAILABLE: Optional[bool] = None
+_NVENC_LOCK = threading.Lock()
 
 
 def _nvenc_available() -> bool:
     """Check (once) whether h264_nvenc is available and physically functional on this hardware."""
     global _NVENC_AVAILABLE
-    if _NVENC_AVAILABLE is not None:
-        return _NVENC_AVAILABLE
+    with _NVENC_LOCK:
+        if _NVENC_AVAILABLE is not None:
+            return _NVENC_AVAILABLE
 
-    try:
-        # Check encoder list first
-        result = subprocess.run(
-            [_ff(), "-encoders", "-v", "quiet"],
-            capture_output=True, text=True, check=False
-        )
-        if "h264_nvenc" not in result.stdout:
+        try:
+            # Check encoder list first
+            result = subprocess.run(
+                [_ff(), "-encoders", "-v", "quiet"],
+                capture_output=True, text=True, check=False,
+                creationflags=_NO_WINDOW,
+            )
+            if "h264_nvenc" not in result.stdout:
+                _NVENC_AVAILABLE = False
+            else:
+                # Active hardware probe: verify that NVIDIA driver & GPU actually accept NVENC
+                test_cmd = [
+                    _ff(), "-v", "quiet",
+                    "-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.04",
+                    "-c:v", "h264_nvenc",
+                    "-f", "null", "-",
+                ]
+                probe = subprocess.run(
+                    test_cmd, capture_output=True, check=False,
+                    creationflags=_NO_WINDOW,
+                )
+                _NVENC_AVAILABLE = (probe.returncode == 0)
+        except Exception:
             _NVENC_AVAILABLE = False
-        else:
-            # Active hardware probe: verify that NVIDIA driver & GPU actually accept NVENC
-            test_cmd = [
-                _ff(), "-v", "quiet",
-                "-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.04",
-                "-c:v", "h264_nvenc",
-                "-f", "null", "-",
-            ]
-            probe = subprocess.run(test_cmd, capture_output=True, check=False)
-            _NVENC_AVAILABLE = (probe.returncode == 0)
-    except Exception:
-        _NVENC_AVAILABLE = False
 
-    logger.info("h264_nvenc hardware functional: %s", _NVENC_AVAILABLE)
-    return _NVENC_AVAILABLE
+        logger.info("h264_nvenc hardware functional: %s", _NVENC_AVAILABLE)
+        return _NVENC_AVAILABLE
 
 
 def _get_encoder_args(use_gpu: Optional[bool] = None, preset_speed: str = "fast") -> list[str]:
@@ -767,29 +781,51 @@ def _run_with_progress(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        creationflags=_NO_WINDOW,
     )
 
     time_pattern = re.compile(r"time=(\d+):(\d+):([\d.]+)")
     last_pct = -1.0
+    stderr_tail: deque[str] = deque(maxlen=25)
 
-    for line in proc.stderr:  # type: ignore[union-attr]
-        m = time_pattern.search(line)
-        if m and total_duration > 0:
-            h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
-            current = h * 3600 + mi * 60 + s
-            pct = min(current / total_duration, 1.0)
-            if pct - last_pct >= 0.05:  # report every 5%
-                logger.debug("%s: %.0f%%", label, pct * 100)
-                if progress_cb:
-                    progress_cb(pct)
-                last_pct = pct
+    try:
+        if proc.stderr is not None:
+            for line in proc.stderr:
+                stripped = line.rstrip()
+                if stripped:
+                    stderr_tail.append(stripped)
+                m = time_pattern.search(line)
+                if m and total_duration > 0:
+                    h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
+                    current = h * 3600 + mi * 60 + s
+                    pct = min(current / total_duration, 1.0)
+                    if pct - last_pct >= 0.05:  # report every 5%
+                        logger.debug("%s: %.0f%%", label, pct * 100)
+                        if progress_cb:
+                            progress_cb(pct)
+                        last_pct = pct
+        proc.wait()
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+        raise
+    finally:
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
 
-    proc.wait()
     elapsed = time.perf_counter() - t0
     if proc.returncode != 0:
+        tail_msg = "\n".join(stderr_tail)
+        logger.error("FFmpeg failure during '%s' (code %s):\n%s", label, proc.returncode, tail_msg)
         raise RuntimeError(
             f"FFmpeg exited with code {proc.returncode} during '{label}'. "
-            f"Check logs for details."
+            f"Tail: {stderr_tail[-1] if stderr_tail else 'no stderr output'}"
         )
     logger.info("%s complete in %.1f s.", label, elapsed)
 
@@ -899,8 +935,8 @@ def _write_concat_list(clip_paths: list[Path], list_file: Path) -> None:
     """
     lines = ["ffconcat version 1.0\n"]
     for p in clip_paths:
-        # Normalize to forward-slash (Windows compatibility)
-        fp = str(p.resolve()).replace("\\", "/")
+        # Normalize to forward-slash and escape embedded single quotes for ffconcat
+        fp = str(p.resolve()).replace("\\", "/").replace("'", "'\\''")
         lines.append(f"file '{fp}'\n")
     list_file.write_text("".join(lines), encoding="utf-8")
     logger.debug("Concat list → %s (%d clips)", list_file.name, len(clip_paths))
@@ -957,29 +993,31 @@ def concatenate_clips(
     if total_duration is None:
         total_duration = sum(probe_media(p).duration for p in clip_paths if p.exists())
 
-    # ── Write concat list ──────────────────────────────────────────────────────
-    concat_list = cfg.temp_cache_dir / "concat_list.txt"
+    # ── Write concat list (unique per call to avoid concurrent collisions) ──────
+    cfg.temp_cache_dir.mkdir(parents=True, exist_ok=True)
+    concat_list = cfg.temp_cache_dir / f"concat_list_{uuid.uuid4().hex[:8]}.txt"
     _write_concat_list(clip_paths, concat_list)
 
     # ── Optional SFX track mixdown ─────────────────────────────────────────────
     sfx_path = kwargs.get("sfx_path")
+    mixed_tmp: Optional[Path] = None
     if sfx_path and Path(sfx_path).exists():
         try:
             from services.sfx_manager import SFXManager
             sfx_mgr = SFXManager()
-            mixed_tmp = cfg.temp_cache_dir / f"concat_mixed_{int(time.time() * 1000)}.wav"
+            mixed_tmp = cfg.temp_cache_dir / f"concat_mixed_{uuid.uuid4().hex[:8]}.wav"
             audio_path = sfx_mgr.mix_voiceover_with_sfx(audio_path, Path(sfx_path), mixed_tmp)
         except Exception as sfx_err:
             logger.warning("Could not mix sfx_path in concatenate_clips: %s", sfx_err)
 
     # ── Build filter_complex / -vf chain ──────────────────────────────────────
     # Subtitle filter needs special Windows path treatment:
-    # backslashes → forward slashes, colon in drive letter escaped as \\:
+    # backslashes → forward slashes, colon in drive letter escaped as \:, quotes/brackets escaped
     vf_parts: list[str] = []
     if subtitle_path and subtitle_path.exists():
         sub_fp = str(subtitle_path.resolve()).replace("\\", "/")
-        # Escape colon in drive letter for FFmpeg filter syntax: C:/... → C\:/...
         sub_fp = re.sub(r"^([A-Za-z]):/", r"\1\\:/", sub_fp)
+        sub_fp = sub_fp.replace("'", r"\'").replace("[", r"\[").replace("]", r"\]")
         ext = subtitle_path.suffix.lower()
         if ext == ".ass":
             vf_parts.append(f"ass='{sub_fp}'")
@@ -1011,6 +1049,8 @@ def concatenate_clips(
         "-ac", "2",
         # Sync: end at the shorter of video/audio
         "-shortest",
+        # Strip any embedded soft-subtitle streams so only burned-in English subs appear
+        "-sn",
         # Output
         str(output_path),
     ]
@@ -1021,9 +1061,17 @@ def concatenate_clips(
         subtitle_path.name if subtitle_path else "none",
         output_path.name,
     )
-    _run_with_progress(
-        cmd, total_duration, label="Final render", progress_cb=progress_cb
-    )
+    try:
+        _run_with_progress(
+            cmd, total_duration, label="Final render", progress_cb=progress_cb
+        )
+    finally:
+        for tmp_file in (concat_list, mixed_tmp):
+            if tmp_file is not None:
+                try:
+                    tmp_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
     return output_path
 
 
@@ -1071,6 +1119,7 @@ def lossless_concat_videos(
         "-safe", "0",
         "-i", str(concat_list),
         "-c", "copy",
+        "-sn",
         str(output_path),
     ]
 
@@ -1169,7 +1218,7 @@ def extract_subclip(
     raw_dur = max(end_sec - start_sec, 0.1)
     effective_dur = target_duration if target_duration is not None and target_duration > 0 else raw_dur
 
-    w, h = RESOLUTIONS.get(resolution, (OUTPUT_WIDTH, OUTPUT_HEIGHT))
+    w, h = RESOLUTIONS.get(resolution.lower(), (OUTPUT_WIDTH, OUTPUT_HEIGHT))
 
     # Fast stream-copy path when allowed and video matches target dimensions exactly without padding
     can_stream_copy = (
@@ -1189,6 +1238,7 @@ def extract_subclip(
             "-t", f"{effective_dur:.3f}",
             "-c:v", "copy",
             "-avoid_negative_ts", "make_zero",
+            "-sn",
             *(["-an"] if should_strip_audio else ["-c:a", "copy"]),
             str(output_path),
         ]
@@ -1216,6 +1266,7 @@ def extract_subclip(
             "-vf", vf,
             *enc,
             *(["-an"] if should_strip_audio else ["-c:a", "aac", "-b:a", "128k"]),
+            "-sn",
             "-t", f"{effective_dur:.3f}",
             str(output_path),
         ]

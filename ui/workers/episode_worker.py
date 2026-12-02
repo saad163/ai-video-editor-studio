@@ -180,7 +180,7 @@ class EpisodeCompilerWorker(QThread):
 
             res = compiler.compile()
             if self._is_cancelled or res is None:
-                self.status_message.emit("Compilation cancelled.")
+                self._emit_error("Compilation cancelled by user.")
                 return
 
             self.token_stats = res.token_stats

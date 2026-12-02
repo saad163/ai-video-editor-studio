@@ -259,6 +259,10 @@ class PlayerView(QWidget):
         self._player.positionChanged.connect(self._on_player_position_changed)
         self._player.durationChanged.connect(self._on_player_duration_changed)
         self._player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self._player.errorOccurred.connect(self._on_player_error)
+
+    def _on_player_error(self, _error, error_str: str) -> None:
+        self.lbl_selected_title.setText(f"⚠️ Playback error: {error_str or 'Unsupported codec'}")
 
     def scan_output_folder(self) -> None:
         """Scan output/ directory for mp4 files."""
@@ -308,8 +312,12 @@ class PlayerView(QWidget):
             self.lbl_info_fps.setText(f"FPS: {info.fps:.0f}")
             self.lbl_info_size.setText(f"Size: {sz_mb:.1f}MB")
             self.lbl_info_codecs.setText(f"{info.video_codec}/{info.audio_codec}")
-        except Exception as e:
-            self.lbl_info_res.setText(f"Probed: {path.name}")
+        except Exception:
+            self.lbl_info_res.setText(f"Res: N/A ({path.name})")
+            self.lbl_info_dur.setText("Dur: N/A")
+            self.lbl_info_fps.setText("FPS: N/A")
+            self.lbl_info_size.setText("Size: N/A")
+            self.lbl_info_codecs.setText("Codecs: N/A")
 
     def _toggle_playback(self) -> None:
         if self._player.playbackState() == QMediaPlayer.PlayingState:

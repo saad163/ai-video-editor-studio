@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QHeaderView, QFrame, QMessageBox
 )
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 
 from utils.config import get_config
 from utils.file_helpers import clean_directory, get_directory_size_gb
@@ -122,16 +123,26 @@ class AssetsView(QWidget):
                 status_item = QTableWidgetItem(p["status"].capitalize())
                 status_item.setTextAlignment(Qt.AlignCenter)
                 if p["status"] == "done":
-                    status_item.setForeground(Qt.darkGreen)
-                elif p["status"] == "error":
-                    status_item.setForeground(Qt.red)
+                    status_item.setForeground(QColor("#34D399"))
+                elif p["status"] in ("error", "failed"):
+                    status_item.setForeground(QColor("#F87171"))
                 self.table.setItem(row, 3, status_item)
 
                 self.table.setItem(row, 4, QTableWidgetItem(p["created_at"]))
         except Exception as e:
-            pass
+            from utils.logger import get_logger
+            get_logger(__name__).warning("Failed to load projects in AssetsView: %s", e)
 
     def _clean_temp(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Confirm Temp Cleanup",
+            "Delete all temporary render chunks and extracted frames?\nDo not run this while a render is active.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
         cfg = get_config()
         deleted = clean_directory(cfg.temp_chunks_dir) + clean_directory(cfg.temp_frames_dir)
         QMessageBox.information(

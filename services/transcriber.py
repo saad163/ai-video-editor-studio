@@ -358,7 +358,7 @@ class TranscriptionService:
         audio_hash = compute_file_hash(audio_path)
 
         if use_cache and not force_retranscribe:
-            cached_row = get_cached_transcription(audio_hash)
+            cached_row = get_cached_transcription(audio_hash, task=task)
             # Only use cache if the cached language matches the requested language
             if cached_row is not None and (language is None or cached_row["language"] == language):
                 logger.info("Cache hit for '%s' (language=%s) — skipping Whisper.", audio_path.name, cached_row["language"])
@@ -478,7 +478,7 @@ class TranscriptionService:
             )
 
             # ── Persist to DB ──────────────────────────────────────────────────────
-            self._persist(result, project_id, audio_path)
+            self._persist(result, project_id, audio_path, task=task)
 
             if progress_cb:
                 progress_cb(1.0)
@@ -502,7 +502,7 @@ class TranscriptionService:
     # ── Internal helpers ───────────────────────────────────────────────────────
 
     def _persist(
-        self, result: TranscriptionResult, project_id: Optional[int], audio_path: Path
+        self, result: TranscriptionResult, project_id: Optional[int], audio_path: Path, task: str = "transcribe"
     ) -> None:
         """Save audio asset and transcription to SQLite."""
         try:
@@ -520,6 +520,7 @@ class TranscriptionService:
                 segments_json=result.segments_as_json(),
                 language=result.language,
                 model_used=result.model_used,
+                task=task,
             )
             logger.info("Transcription persisted to database.")
         except Exception as exc:

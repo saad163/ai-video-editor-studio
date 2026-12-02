@@ -36,14 +36,22 @@ class InterviewScanWorker(QThread):
         force_redownload: bool = False,
         filter_mode: str = "strict",
         use_cache: bool = True,
+        parent=None,
     ) -> None:
-        super().__init__()
+        super().__init__(parent)
         self.url = url.strip()
         self.api_key = api_key
         self.force_redownload = force_redownload
         self.filter_mode = filter_mode
         self.use_cache = use_cache
+        self._is_cancelled = False
         self.scanner = InterviewScanner(api_key=api_key)
+
+    def cancel(self) -> None:
+        self._is_cancelled = True
+
+    def stop(self) -> None:
+        self.cancel()
 
     def run(self) -> None:
         """Run download and scan pipeline on worker thread."""
@@ -52,9 +60,13 @@ class InterviewScanWorker(QThread):
         self.progress.emit(5)
 
         try:
+            if self.scanner is None:
+                self.scanner = InterviewScanner(api_key=self.api_key)
+
             def _progress_callback(pct: int, msg: str) -> None:
-                self.progress.emit(pct)
-                self.status_message.emit(msg)
+                if not self._is_cancelled:
+                    self.progress.emit(pct)
+                    self.status_message.emit(msg)
 
             video_path, segments = self.scanner.scan_url(
                 url=self.url,
@@ -63,6 +75,11 @@ class InterviewScanWorker(QThread):
                 filter_mode=self.filter_mode,
                 use_cache=self.use_cache,
             )
+
+            if self._is_cancelled:
+                self.status_message.emit("Scan cancelled.")
+                self.scan_failed.emit("Scan cancelled by user.")
+                return
 
             logger.info(
                 "InterviewScanWorker succeeded: %s (%d segments detected, mode=%s)",

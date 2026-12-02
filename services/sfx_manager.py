@@ -278,7 +278,10 @@ class SFXManager:
         for s in selected_sfx:
             p = self.get_sfx_path(str(s)) if isinstance(s, str) else s
             if p and p.exists():
-                resolved_paths.append(p)
+                resolved_paths.append(p.resolve())
+
+        # Deduplicate resolved paths so alias duplicates don't empty the non-repeating pool
+        resolved_paths = list(dict.fromkeys(resolved_paths))
 
         if not resolved_paths:
             return []
@@ -390,13 +393,29 @@ class SFXManager:
             unpacked = struct.unpack(f"<{n_frames * channels}h", raw)
             # If stereo or multi-channel, downmix to mono
             if channels == 1:
-                return list(unpacked)
+                mono = list(unpacked)
             else:
                 mono = []
                 for i in range(0, len(unpacked), channels):
                     avg = int(sum(unpacked[i : i + channels]) / channels)
                     mono.append(avg)
-                return mono
+
+            # Resample via linear interpolation if WAV sample rate differs from target_sr
+            if framerate > 0 and target_sr > 0 and framerate != target_sr and len(mono) > 1:
+                ratio = framerate / float(target_sr)
+                out_len = max(1, int(round(len(mono) / ratio)))
+                resampled: list[int] = []
+                max_idx = len(mono) - 1
+                for i in range(out_len):
+                    pos = i * ratio
+                    idx0 = min(max_idx, int(pos))
+                    idx1 = min(max_idx, idx0 + 1)
+                    frac = pos - idx0
+                    val = mono[idx0] * (1.0 - frac) + mono[idx1] * frac
+                    resampled.append(int(round(val)))
+                return resampled
+
+            return mono
         except Exception as exc:
             logger.warning("Could not read WAV samples from %s: %s", wav_path.name, exc)
             return []
@@ -427,7 +446,7 @@ class SFXManager:
             "-i", str(voiceover_path),
             "-i", str(Path(sfx_track_path).resolve()),
             "-filter_complex",
-            "[0:a]volume=1.0[vo];[1:a]volume=1.0[sfx];[vo][sfx]amix=inputs=2:duration=first:dropout_transition=0[aout]",
+            "[0:a]volume=1.0[vo];[1:a]volume=1.0[sfx];[vo][sfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]",
             "-map", "[aout]",
             "-c:a", "pcm_s16le",
             "-ar", "48000",
@@ -435,7 +454,8 @@ class SFXManager:
         ]
 
         logger.info("Mixing transition SFX track with voiceover → %s", output_path.name)
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        res = subprocess.run(cmd, capture_output=True, text=True, creationflags=no_win)
         if res.returncode != 0:
             logger.warning("FFmpeg SFX audio mix failed: %s; falling back to clean voiceover.", res.stderr)
             return voiceover_path

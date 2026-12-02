@@ -262,17 +262,37 @@ class SettingsView(QWidget):
         out_d = self.edit_output_dir.text().strip()
         temp_d = self.edit_temp_dir.text().strip()
 
-        lines = [
-            f"GEMINI_API_KEY={gemini_key}",
-            f"WHISPER_MODEL_SIZE={model_size}",
-            f"COMPUTE_DEVICE={device}",
-            f"OUTPUT_DIR={out_d}",
-            f"TEMP_DIR={temp_d}",
-            "LOG_LEVEL=INFO",
-            "MAX_TEMP_SIZE_GB=5\n",
-        ]
+        updates = {
+            "GEMINI_API_KEY": gemini_key,
+            "WHISPER_MODEL_SIZE": model_size,
+            "COMPUTE_DEVICE": device,
+            "OUTPUT_DIR": out_d,
+            "TEMP_DIR": temp_d,
+        }
         try:
-            env_path.write_text("\n".join(lines), encoding="utf-8")
+            existing_lines: list[str] = []
+            if env_path.exists():
+                existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+            seen_keys: set[str] = set()
+            merged_lines: list[str] = []
+            for line in existing_lines:
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k = stripped.split("=", 1)[0].strip()
+                    if k in updates:
+                        merged_lines.append(f"{k}={updates[k]}")
+                        seen_keys.add(k)
+                        continue
+                merged_lines.append(line)
+            for k, v in updates.items():
+                if k not in seen_keys:
+                    merged_lines.append(f"{k}={v}")
+            if "LOG_LEVEL" not in {l.split("=", 1)[0].strip() for l in merged_lines if "=" in l}:
+                merged_lines.append("LOG_LEVEL=INFO")
+            if "MAX_TEMP_SIZE_GB" not in {l.split("=", 1)[0].strip() for l in merged_lines if "=" in l}:
+                merged_lines.append("MAX_TEMP_SIZE_GB=5")
+
+            env_path.write_text("\n".join(merged_lines) + "\n", encoding="utf-8")
             reload_config()
             QMessageBox.information(self, "Settings Saved", "Configuration saved to .env successfully.")
         except Exception as e:
