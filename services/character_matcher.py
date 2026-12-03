@@ -315,6 +315,7 @@ class CharacterMatcher:
             return None
 
         valid_candidates = [img for img in candidates if img != last_image] if len(candidates) > 1 else list(candidates)
+        unused_candidates = [img for img in valid_candidates if img not in used_images]
 
         if narration_text:
             scored = [
@@ -323,18 +324,28 @@ class CharacterMatcher:
             ]
             scored.sort(key=lambda pair: pair[1], reverse=True)
 
-            # If there is a meaningful semantic match
+            # 1. Prefer unused image with positive semantic match
             if scored and scored[0][1] > 0.0:
-                unused = [img for img, sc in scored if sc > 0.0 and img not in used_images]
-                if unused:
-                    chosen = unused[0]
+                unused_scored = [img for img, sc in scored if sc > 0.0 and img not in used_images]
+                if unused_scored:
+                    chosen = unused_scored[0]
                     used_images.add(chosen)
                     return chosen
-                chosen = scored[0][0]
-                used_images.add(chosen)
-                return chosen
 
-        # Fallback to round-robin from pool
+        # 2. Strictly pick any remaining unused image in the pool before repeating!
+        if unused_candidates:
+            chosen = unused_candidates[0]
+            used_images.add(chosen)
+            return chosen
+
+        # 3. Check global unused images across all pools before repeating in current pool
+        global_unused = [img for img in self._all_images if img not in used_images and img != last_image]
+        if global_unused:
+            chosen = global_unused[0]
+            used_images.add(chosen)
+            return chosen
+
+        # 4. Pool exhausted: fallback to round-robin from pool (still avoiding last_image)
         if pool is not None:
             chosen = pool.next_image(global_last=last_image)
             if chosen:

@@ -86,6 +86,7 @@ class InterviewCompileConfig:
     bg_image_path: Optional[str] = None
     bg_blur_amount: float = 0.0
     sfx_path: Optional[Path] = None
+    transition_sfx: Optional[dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         self.interview_config = dict(self.interview_config)
@@ -295,16 +296,44 @@ class InterviewCompiler:
             max_end = max(c["target_end_sec"] for c in confirmed_clips)
             final_dur = max(final_dur, max_end)
 
-        concatenate_clips(
-            clip_paths=timeline_clips,
-            audio_path=master_audio_path,
-            output_path=self.cfg.output_path,
-            subtitle_path=ass_path,
-            progress_cb=_final_prog,
-            total_duration=final_dur,
-            resolution=self.cfg.resolution,
-            sfx_path=self.cfg.sfx_path,
-        )
+        effective_sfx_path = self.cfg.sfx_path
+        sfx_track_tmp: Optional[Path] = None
+        sfx_cfg = self.cfg.transition_sfx or {}
+        if not effective_sfx_path and sfx_cfg.get("enabled", True) and sfx_cfg.get("selected_sfx") and len(timeline_clips) > 1:
+            try:
+                from services.sfx_manager import SFXManager
+                sfx_mgr = SFXManager()
+                clip_durs = [probe_media(p).duration for p in timeline_clips if p.exists()]
+                sfx_track_tmp = temp_dir / f"t3_proj_{project_id}_sfx_track.wav"
+                built = sfx_mgr.build_transition_audio_track(
+                    clip_durations=clip_durs,
+                    selected_sfx=sfx_cfg["selected_sfx"],
+                    output_path=sfx_track_tmp,
+                    volume=sfx_cfg.get("volume", 0.35),
+                )
+                if built and built.exists():
+                    effective_sfx_path = built
+                    logger.info("Template 3: Transition SFX track ready (%s)", built.name)
+            except Exception as sfx_err:
+                logger.warning("Template 3: Could not build transition SFX track: %s", sfx_err)
+
+        try:
+            concatenate_clips(
+                clip_paths=timeline_clips,
+                audio_path=master_audio_path,
+                output_path=self.cfg.output_path,
+                subtitle_path=ass_path,
+                progress_cb=_final_prog,
+                total_duration=final_dur,
+                resolution=self.cfg.resolution,
+                sfx_path=effective_sfx_path,
+            )
+        finally:
+            if sfx_track_tmp and sfx_track_tmp.exists():
+                try:
+                    sfx_track_tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
         self._render_progress(100)
         elapsed = time.perf_counter() - t_start
@@ -410,6 +439,7 @@ class InterviewCompiler:
         timeline_clips: list[Path] = []
         current_time = 0.0
         total_items = len(confirmed_clips) * 2 + 1
+        shared_used_images: set[Path] = set()
 
         for idx, clip in enumerate(confirmed_clips):
             t_start = clip["target_start_sec"]
@@ -428,6 +458,7 @@ class InterviewCompiler:
                         transcription=transcription,
                         progress_offset=10 + int((idx / total_items) * 75),
                         progress_span=int((1 / total_items) * 75),
+                        used_images=shared_used_images,
                     )
                     timeline_clips.extend(gap_clips)
 
@@ -452,6 +483,7 @@ class InterviewCompiler:
                     transcription=transcription,
                     progress_offset=80,
                     progress_span=8,
+                    used_images=shared_used_images,
                 )
                 timeline_clips.extend(tail_clips)
 
@@ -471,7 +503,7 @@ class InterviewCompiler:
           - Frame border (color + line thickness)
         """
         cfg_interview = self.cfg.interview_config or {}
-        clip_scale = max(0.1, min(1.0, float(cfg_interview.get("clip_scale", 0.70))))
+        clip_scale = max(0.1, min(1.0, float(cfg_interview.get("clip_scale", 0.78))))
 
         # Background image & blur configuration
         bg_image_raw = cfg_interview.get("bg_image_path") or getattr(self.cfg, "bg_image_path", None)
@@ -595,9 +627,9 @@ class InterviewCompiler:
             border_img.save(border_path)
 
         # Real Person Segmentation / Foreground Subject Isolation:
-        # If a custom background image is provided (or bg_removal is explicitly enabled),
-        # remove original background from interview speaker using neural segmentation
-        bg_removal = bool(cfg_interview.get("bg_removal", True))
+        # Only run neural cutout when explicitly enabled (bg_removal=True);
+        # by default keep the full cropped interview clip prominent over the blurred backdrop.
+        bg_removal = bool(cfg_interview.get("bg_removal", False))
         person_mask_path: Optional[Path] = None
         if has_bg_image and bg_removal:
             logger.info(
@@ -749,6 +781,7 @@ class InterviewCompiler:
         transcription: TranscriptionResult,
         progress_offset: int = 10,
         progress_span: int = 70,
+        used_images: Optional[set[Path]] = None,
     ) -> list[Path]:
         """
         Renders Ken Burns image clips and video b-roll from the assets directory to fill a gap of `duration`.
@@ -763,6 +796,7 @@ class InterviewCompiler:
         visual_slots = mixer.create_mix(
             total_duration=duration,
             transcription=transcription,
+            used_images=used_images,
         )
 
         clips: list[Path] = []

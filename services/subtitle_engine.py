@@ -298,7 +298,7 @@ def enforce_non_overlapping_cues(segments: list[TranscriptionSegment]) -> list[T
             # Clamp earlier cue's end_sec so it never overlaps next.start_sec
             if prev.end > start_t:
                 clamped_prev_end = round(start_t, 3)
-                if clamped_prev_end - prev.start < 0.10:
+                if clamped_prev_end - prev.start < 0.08:
                     # Previous cue was completely overlapped/subsumed; replace it
                     result.pop()
                 else:
@@ -716,9 +716,9 @@ class SubtitleEngine:
         for idx, seg in enumerate(safe_segments):
             start_t = max(0.0, seg.start)
             next_start = safe_segments[idx + 1].start if (idx + 1) < len(safe_segments) else None
-            end_t = max(seg.end, start_t + 0.1)
+            end_t = max(seg.end, start_t + 0.08)
             if next_start is not None and end_t > next_start:
-                end_t = max(start_t + 0.05, next_start)
+                end_t = max(start_t + 0.04, next_start)
 
             text = self._segment_to_ass_text(seg)
             if not text.strip():

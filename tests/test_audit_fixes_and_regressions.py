@@ -241,3 +241,110 @@ def test_dialog_filter_toggle_preserves_edits_and_releases_player(qtbot):
 
     dlg.reject()
     assert dlg._player.source().isEmpty()
+
+
+def test_image_video_ratio_and_non_repeating_images(tmp_path):
+    """
+    Verify HybridMediaMixer respects image_ratio and selects distinct unused images
+    without repeating until the entire pool is exhausted.
+    """
+    from services.hybrid_mixer import HybridMediaMixer
+    from services.transcriber import TranscriptionSegment, TranscriptionResult
+
+    img_dir = tmp_path / "assets"
+    img_dir.mkdir()
+    for i in range(7):
+        (img_dir / f"pic_{i}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 50)
+    vid_file = img_dir / "broll.mp4"
+    vid_file.write_bytes(b"\x00" * 100)
+
+    segs = [
+        TranscriptionSegment(start=i * 5.0, end=(i + 1) * 5.0, text="Prince William arrived in London", words=[])
+        for i in range(10)
+    ]
+    tr = TranscriptionResult(
+        audio_path=tmp_path / "vo.mp3",
+        audio_hash="h_ratio",
+        language="en",
+        full_text="Prince William arrived in London",
+        segments=segs,
+        model_used="small",
+        elapsed_seconds=0.1,
+    )
+
+    mock_probe = MagicMock(duration=60.0, width=1920, height=1080, has_audio=False)
+    with patch("services.hybrid_mixer.probe_media", return_value=mock_probe):
+        mixer = HybridMediaMixer(
+            images_dir=img_dir,
+            videos_path=img_dir,
+            clip_duration=5.0,
+            image_ratio=0.7,  # 70% of 10 slots = 7 image slots, 3 video slots
+        )
+        slots = mixer.create_mix(total_duration=50.0, transcription=tr)
+
+    img_slots = [s for s in slots if s.media_type == "image"]
+    vid_slots = [s for s in slots if s.media_type == "video"]
+    assert len(img_slots) == 7
+    assert len(vid_slots) == 3
+    # All 7 image slots must use 7 distinct images (zero repeats!)
+    chosen_paths = [s.source_path for s in img_slots]
+    assert len(set(chosen_paths)) == 7
+
+
+def test_template3_wires_transition_sfx_into_final_concat(tmp_path):
+    """Verify Template 3 InterviewCompiler builds transition SFX track and passes sfx_path to concatenate_clips."""
+    from services.transcriber import TranscriptionSegment, TranscriptionResult
+
+    vo = tmp_path / "vo.mp3"
+    vo.write_bytes(b"\x00" * 100)
+    footage = tmp_path / "footage"
+    footage.mkdir()
+    (footage / "img1.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 50)
+    (footage / "img2.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 50)
+    out_mp4 = tmp_path / "t3_sfx.mp4"
+
+    cfg = InterviewCompileConfig(
+        audio_path=vo,
+        footage_path=footage,
+        output_path=out_mp4,
+        transition_sfx={"enabled": True, "selected_sfx": ["whoosh_fast", "pop_smooth"], "volume": 0.4},
+    )
+    compiler = InterviewCompiler(cfg)
+
+    tr = TranscriptionResult(
+        audio_path=vo,
+        audio_hash="h_t3",
+        language="en",
+        full_text="Hello world",
+        segments=[TranscriptionSegment(0.0, 10.0, "Hello world", [])],
+        model_used="small",
+        elapsed_seconds=0.1,
+    )
+    fake_clip_1 = tmp_path / "c1.mp4"
+    fake_clip_2 = tmp_path / "c2.mp4"
+    fake_clip_1.write_bytes(b"\x00" * 50)
+    fake_clip_2.write_bytes(b"\x00" * 50)
+
+    concat_calls = []
+
+    def fake_concat(clip_paths, audio_path, output_path, **kwargs):
+        concat_calls.append(kwargs)
+        Path(output_path).write_bytes(b"\x00" * 100)
+        return Path(output_path)
+
+    mock_probe = MagicMock(duration=5.0, width=1920, height=1080, has_audio=True)
+
+    with patch("services.interview_compiler.init_db"), \
+         patch("services.interview_compiler.create_project", return_value=1), \
+         patch("services.interview_compiler.update_project_status"), \
+         patch("services.interview_compiler.probe_media", return_value=mock_probe), \
+         patch("services.transcriber.TranscriptionService.transcribe", return_value=tr), \
+         patch("services.subtitle_engine.SubtitleEngine.generate_ass"), \
+         patch("services.subtitle_engine.SubtitleEngine.generate_srt"), \
+         patch.object(compiler, "_render_base_timeline", return_value=[fake_clip_1, fake_clip_2]), \
+         patch.object(compiler, "_assemble_master_audio", return_value=vo), \
+         patch("services.interview_compiler.concatenate_clips", side_effect=fake_concat):
+        compiler.compile()
+
+    assert len(concat_calls) == 1
+    assert concat_calls[0].get("sfx_path") is not None

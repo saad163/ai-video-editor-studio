@@ -256,6 +256,7 @@ class VideoRenderWorker(QThread):
                     interview_config=interview_cfg_dict,
                     bg_image_path=getattr(self, "bg_image_path", interview_cfg_dict.get("bg_image_path")),
                     bg_blur_amount=getattr(self, "bg_blur_amount", interview_cfg_dict.get("bg_blur_amount", 0)),
+                    transition_sfx=self.transition_sfx,
                 )
                 compiler = InterviewCompiler(
                     config=compile_cfg,
@@ -809,6 +810,24 @@ class VideoRenderWorker(QThread):
                 self._emit_render_progress(min(global_pct, 90))
 
             part_final_dur = part_audio_dur if part_audio_dur > 0 else part_video_dur
+            part_sfx_tmp: Optional[Path] = None
+            part_sfx_cfg = self.transition_sfx or {}
+            if part_sfx_cfg.get("enabled", True) and part_sfx_cfg.get("selected_sfx") and len(part_clip_paths) > 1:
+                try:
+                    from services.sfx_manager import SFXManager
+                    sfx_mgr = SFXManager()
+                    p_durs = [probe_media(p).duration for p in part_clip_paths if p.exists()]
+                    part_sfx_tmp = cfg.temp_cache_dir / f"proj_{project_id}_p{part_num}_sfx.wav"
+                    part_sfx_tmp = sfx_mgr.build_transition_audio_track(
+                        clip_durations=p_durs,
+                        selected_sfx=part_sfx_cfg["selected_sfx"],
+                        output_path=part_sfx_tmp,
+                        volume=part_sfx_cfg.get("volume", 0.35),
+                    )
+                except Exception as sfx_err:
+                    logger.warning("Part %d SFX track failed: %s", part_num, sfx_err)
+                    part_sfx_tmp = None
+
             concatenate_clips(
                 clip_paths=part_clip_paths,
                 audio_path=part_audio,
@@ -817,7 +836,13 @@ class VideoRenderWorker(QThread):
                 progress_cb=_part_concat_prog,
                 total_duration=part_final_dur,
                 resolution=self.resolution,
+                sfx_path=part_sfx_tmp,
             )
+            if part_sfx_tmp and part_sfx_tmp.exists():
+                try:
+                    part_sfx_tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
             part_video_paths.append(part_out_mp4)
             current_time_offset += part_final_dur

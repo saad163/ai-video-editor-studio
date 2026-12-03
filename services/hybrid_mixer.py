@@ -353,8 +353,12 @@ class HybridMediaMixer:
                 elif assignments_image and img_idx < len(assignments_image):
                     chosen_img = assignments_image[img_idx % len(assignments_image)].image_path
                 elif self._image_files:
-                    candidates = [p for p in self._image_files if p != last_image]
-                    chosen_img = self.rng.choice(candidates if candidates else self._image_files)
+                    unused = [p for p in self._image_files if p not in used_images and p != last_image]
+                    if unused:
+                        chosen_img = self.rng.choice(unused)
+                    else:
+                        candidates = [p for p in self._image_files if p != last_image]
+                        chosen_img = self.rng.choice(candidates if candidates else self._image_files)
 
                 if chosen_img is None:
                     # Fallback to video if image unavailable

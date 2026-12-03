@@ -372,6 +372,13 @@ class SFXManager:
                 # Soft limiter / clamp to 16-bit range
                 master_buffer[dest_idx] = max(-32767, min(32767, mixed))
 
+        logger.info(
+            "SFXManager: Placed %d transition SFX cues across %d clips (volume=%.2f, total_dur=%.1fs)",
+            len(sequence),
+            len(clip_durations),
+            clamped_vol,
+            total_duration,
+        )
         return write_wav_file(output_path, master_buffer, sample_rate=sample_rate)
 
     def _load_wav_samples(self, wav_path: Path, target_sr: int = DEFAULT_SAMPLE_RATE) -> list[int]:

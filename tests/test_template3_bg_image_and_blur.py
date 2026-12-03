@@ -390,3 +390,61 @@ def test_video_render_worker_payload_passing(mock_audio, sample_bg_image, tmp_pa
     assert cfg.bg_blur_amount == 30
     assert cfg.interview_config["bg_image_path"] == str(sample_bg_image)
     assert cfg.interview_config["bg_blur_amount"] == 30
+
+
+def test_template3_default_keeps_prominent_interview_clip_and_auto_blur(qtbot, mock_audio, mock_source_video, sample_bg_image, tmp_path):
+    """
+    Verify selecting a custom background image auto-applies default blur (25%) if at 0,
+    and InterviewCompiler defaults bg_removal=False so the full cropped interview clip
+    stays prominent over the blurred backdrop without shrinking into tiny cutouts.
+    """
+    view = StudioView()
+    qtbot.addWidget(view)
+    view.combo_format.setCurrentIndex(2)
+    assert view.slider_interview_blur.value() == 0
+
+    view.set_interview_bg_image(str(sample_bg_image))
+    assert view.slider_interview_blur.value() == 25
+    icfg = view.get_interview_config()
+    assert icfg["bg_removal"] is False
+
+    cfg = InterviewCompileConfig(
+        audio_path=mock_audio,
+        footage_path=tmp_path,
+        output_path=tmp_path / "out_prominent.mp4",
+        resolution="1080p",
+        bg_image_path=str(sample_bg_image),
+        bg_blur_amount=25.0,
+        interview_config=icfg,
+    )
+    compiler = InterviewCompiler(config=cfg)
+    clip = {
+        "source_video": str(mock_source_video),
+        "trim_start_sec": 0.0,
+        "trim_end_sec": 5.0,
+        "duration_sec": 5.0,
+        "target_start_sec": 0.0,
+        "target_end_sec": 5.0,
+        "label": "Prominent Clip",
+        "segment_id": 1,
+        "crop_top": 40,
+        "crop_bottom": 40,
+        "crop_left": 100,
+        "crop_right": 100,
+    }
+    mock_probe = MagicMock(width=1920, height=1080, has_audio=True)
+    cmds = []
+
+    def fake_run(cmd, duration, label=None):
+        cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"\x00" * 100)
+
+    with patch("services.interview_compiler._run_with_progress", side_effect=fake_run), \
+         patch("services.interview_compiler.probe_media", return_value=mock_probe):
+        compiler._render_single_styled_interview_clip(clip, tmp_path / "styled_prom.mp4", tmp_path)
+
+    cmd_str = " ".join(cmds[0])
+    assert "boxblur=25[bg]" in cmd_str
+    assert "crop=1720:1000:100:40" in cmd_str
+    # Must NOT run person_mask cutout when bg_removal=False
+    assert "person_mask" not in cmd_str

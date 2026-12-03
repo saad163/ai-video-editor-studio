@@ -1923,6 +1923,8 @@ class StudioView(QWidget):
         clean_path = str(path or "").strip()
         self.edit_interview_bg_image.setText(clean_path)
         self._update_interview_bg_thumbnail(clean_path)
+        if clean_path and hasattr(self, "slider_interview_blur") and self.slider_interview_blur.value() == 0:
+            self.slider_interview_blur.setValue(25)
 
     def _update_interview_bg_thumbnail(self, path_str: str) -> None:
         if path_str and Path(path_str).is_file():
@@ -2125,9 +2127,10 @@ class StudioView(QWidget):
             "music_path": self.edit_interview_music.text().strip(),
             "music_volume": self.slider_interview_music_vol.value() / 100.0,
             "bg_image_path": self.edit_interview_bg_image.text().strip() if hasattr(self, "edit_interview_bg_image") else "",
-            "bg_blur_amount": self.slider_interview_blur.value() if hasattr(self, "slider_interview_blur") else 0,
+            "bg_blur_amount": self.slider_interview_blur.value() if hasattr(self, "slider_interview_blur") else 25,
             "clip_scale": self.slider_interview_scale.value() / 100.0,
             "bg_blur": self.slider_interview_blur.value() / 100.0,
+            "bg_removal": False,
             "border_enabled": self.chk_interview_border.isChecked(),
             "border_color": self._interview_border_color,
             "border_thickness": self.slider_interview_border_thickness.value(),
