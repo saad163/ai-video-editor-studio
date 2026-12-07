@@ -32,7 +32,7 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-INTERVIEW_FILTER_VERSION = "v3_strict_man_to_man"
+INTERVIEW_FILTER_VERSION = "v4_strict_man_to_man_dialogue"
 STRICT_FILTER_VERSION = INTERVIEW_FILTER_VERSION
 
 
@@ -445,8 +445,9 @@ class InterviewScanner:
 
             if frame_scores:
                 max_score = max(f["score"] for f in frame_scores)
-                has_two_person_frame = any(f.get("is_two_person", False) or f.get("face_count", 0) >= 2 for f in frame_scores)
-                speaker_frames = [f for f in frame_scores if f.get("is_speaker", False) or f.get("face_count", 0) >= 1]
+                two_person_frames = [f for f in frame_scores if f.get("is_two_person", False) or (2 <= f.get("face_count", 0) <= 3)]
+                crowd_frames = [f for f in frame_scores if f.get("face_count", 0) > 3]
+                speaker_frames = [f for f in frame_scores if f.get("is_speaker", False) or (1 <= f.get("face_count", 0) <= 2)]
                 all_cx = [
                     cx
                     for f in frame_scores
@@ -454,11 +455,14 @@ class InterviewScanner:
                 ]
                 has_left = any(f.get("has_left_speaker", False) for f in frame_scores)
                 has_right = any(f.get("has_right_speaker", False) for f in frame_scores)
-                # Alternating two-person shots: >=2 speaker frames with distinct horizontal positions
-                alternating_two_person = len(speaker_frames) >= 2 and (
-                    (has_left and has_right) or (len(all_cx) >= 2 and (max(all_cx) - min(all_cx)) >= 0.20)
+                # Consistent two-person presence (>=2 two-person frames, or 1 high-confidence 2-person frame)
+                consistent_two_person = (len(two_person_frames) >= 2) or (len(two_person_frames) >= 1 and max_score >= 0.70)
+                # Alternating conversational two-person shots (>=3 speaker frames with left/right separation)
+                alternating_two_person = len(speaker_frames) >= 3 and (
+                    (has_left and has_right) or (len(all_cx) >= 2 and (max(all_cx) - min(all_cx)) >= 0.22)
                 )
-                is_man_to_man = bool(has_two_person_frame or alternating_two_person)
+                is_crowd_dominant = len(crowd_frames) >= 3
+                is_man_to_man = bool((consistent_two_person or alternating_two_person) and not is_crowd_dominant)
                 has_human = any(f.get("is_interview", False) or f.get("score", 0.0) >= 0.40 for f in frame_scores)
             else:
                 max_score = 0.0
@@ -474,7 +478,7 @@ class InterviewScanner:
                 seg.speaker = "Two-Person Dialogue"
 
             if filter_mode == "strict":
-                if is_man_to_man and max_score >= 0.45:
+                if is_man_to_man and max_score >= 0.55:
                     verified.append(seg)
                 else:
                     logger.info(

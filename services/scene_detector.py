@@ -132,16 +132,17 @@ def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rem
 
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        if area >= (total_px * 0.005):  # At least 0.5% of frame
+        # Interview-scale faces/heads occupy >= 1.2% and <= 25% of frame (filters tiny crowd faces & warm walls)
+        if (total_px * 0.012) <= area <= (total_px * 0.25):
             x, y, bw, bh = cv2.boundingRect(cnt)
             aspect = bh / max(1, bw)
             bbox_area = bw * bh
 
-            # Faces / upper heads typically have aspect ratio 0.5 to 3.2 and are not entire screen
-            if 0.5 <= aspect <= 3.2 and bbox_area < (total_px * 0.70):
+            # Faces / upper heads typically have aspect ratio 0.55 to 2.8 and are not entire screen
+            if 0.55 <= aspect <= 2.8 and bbox_area < (total_px * 0.35):
                 cy = y + (bh // 2)
-                # Face center usually in upper 85% of frame (not solely feet/floor)
-                if cy <= int(eval_h * 0.85):
+                # Face center usually in upper 80% of frame (not solely feet/floor)
+                if cy <= int(eval_h * 0.80):
                     face_candidates.append({
                         "bbox": (x, y, bw, bh),
                         "area": area,
@@ -202,8 +203,15 @@ def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rem
     is_two_person = False
     is_speaker = False
 
-    if face_count >= 2:
-        # Strict two-person / man-to-man interview framing (host and guest, dialogue exchange)
+    is_crowd = face_count > 3
+    has_two_distinct_speakers = False
+    if 2 <= face_count <= 3:
+        xs = [f["center"][0] for f in face_candidates]
+        if (max(xs) - min(xs)) >= int(eval_w * 0.18):
+            has_two_distinct_speakers = True
+
+    if has_two_distinct_speakers:
+        # Strict two-person / man-to-man interview framing (host and guest, horizontally separated)
         is_two_person = True
         is_speaker = True
         is_interview = True
@@ -211,6 +219,10 @@ def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rem
         pos_score = 0.30 if any(f["center"][1] <= int(eval_h * 0.80) for f in face_candidates) else 0.15
         body_score = min(0.20, (human_coverage / 0.20) * 0.20)
         score = min(1.0, 0.40 + face_score + pos_score + body_score)
+    elif is_crowd:
+        # Crowd / street / event shot (>3 faces) is NOT a man-to-man talk
+        score = 0.15
+        is_interview = False
     elif face_count == 1:
         # Genuine single interview speaker / talking head
         is_speaker = True

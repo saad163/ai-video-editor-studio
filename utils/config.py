@@ -12,6 +12,7 @@ raw os.path strings.
 from __future__ import annotations
 
 import os
+import sys
 import logging
 from pathlib import Path
 from functools import lru_cache
@@ -19,9 +20,16 @@ from functools import lru_cache
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, ConfigDict
 
-# ── Resolve project root (the directory that contains main.py) ────────────────
-# This file lives at <root>/utils/config.py  →  two levels up = project root.
-PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+# ── Resolve project root (writable runtime dir) & bundle dir (read-only assets) ──
+# When frozen via PyInstaller, sys.executable lives in the distribution folder
+# (writable for database/, temp/, output/, logs/, .env), whereas sys._MEIPASS holds
+# read-only bundled assets.
+if getattr(sys, "frozen", False):
+    PROJECT_ROOT: Path = Path(sys.executable).resolve().parent
+    BUNDLE_DIR: Path = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT)).resolve()
+else:
+    PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+    BUNDLE_DIR: Path = PROJECT_ROOT
 
 # Load .env from project root (silently does nothing if the file is absent)
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=True)
@@ -49,6 +57,7 @@ class AppConfig(BaseModel):
 
     # ── Paths ──────────────────────────────────────────────────────────────────
     project_root: Path = Field(default=PROJECT_ROOT)
+    bundle_dir: Path = Field(default=BUNDLE_DIR)
     temp_dir: Path = Field(default=PROJECT_ROOT / "temp")
     output_dir: Path = Field(default=PROJECT_ROOT / "output")
     db_path: Path = Field(default=PROJECT_ROOT / "database" / "app.db")
@@ -112,8 +121,10 @@ def get_config() -> AppConfig:
 
     cfg = AppConfig(
         gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
-        whisper_model_size=os.getenv("WHISPER_MODEL_SIZE", "small"),
+        whisper_model_size=(os.getenv("WHISPER_MODEL") or os.getenv("WHISPER_MODEL_SIZE") or "small"),
         compute_device=os.getenv("COMPUTE_DEVICE", "auto"),
+        project_root=PROJECT_ROOT,
+        bundle_dir=BUNDLE_DIR,
         temp_dir=temp_dir,
         output_dir=output_dir,
         db_path=PROJECT_ROOT / "database" / "app.db",

@@ -490,3 +490,54 @@ def test_no_overlapping_or_double_subtitle_cues_in_ass_and_srt(tmp_path):
 
     for i in range(len(parsed_srt) - 1):
         assert parsed_srt[i + 1][0] >= parsed_srt[i][1], f"SRT overlap between {parsed_srt[i]} and {parsed_srt[i+1]}"
+
+
+def test_word_timestamp_pause_chunking_and_batched_translation():
+    """
+    Verify chunk_segments splits at actual word timestamps & pauses (no uniform drift)
+    and Gemini translation batches >25 segments while keeping exact 1:1 timestamps.
+    """
+    from services.transcriber import TranscriptionSegment, WordTimestamp, chunk_segments
+    from services.subtitle_engine import _translate_segments_with_gemini
+
+    # 1. Word-level pause chunking: 2 words at 0.0-1.0s, 2s silence, 2 words at 3.0-4.0s
+    words = [
+        WordTimestamp("Hello", 0.0, 0.4),
+        WordTimestamp("world", 0.45, 1.0),
+        WordTimestamp("Next", 3.0, 3.4),
+        WordTimestamp("line", 3.45, 4.0),
+    ]
+    seg = TranscriptionSegment(start=0.0, end=4.0, text="Hello world Next line", words=words)
+    chunks = chunk_segments([seg], max_words=6, max_duration=3.5)
+    assert len(chunks) == 2
+    assert chunks[0].text == "Hello world"
+    assert chunks[0].start == 0.0 and chunks[0].end == 1.0
+    assert chunks[1].text == "Next line"
+    assert chunks[1].start == 3.0 and chunks[1].end == 4.0
+
+    # 2. Batched Gemini translation (>25 segments) preserves exact 1:1 timestamps
+    many_segs = [
+        TranscriptionSegment(start=float(i * 2), end=float(i * 2 + 1.5), text=f"جملہ {i}")
+        for i in range(30)
+    ]
+
+    def fake_gen(api_key, contents, generation_config=None, timeout=45.0):
+        # Parse input batch from prompt
+        payload_str = contents.split("):\n", 1)[1]
+        items = json.loads(payload_str)
+        resp_items = [
+            {"i": it["i"], "start": it["start"], "end": it["end"], "text": f"Sentence {it['start']}"}
+            for it in items
+        ]
+        m = MagicMock()
+        m.text = json.dumps(resp_items)
+        return m, "gemini-3-flash-preview"
+
+    with patch("services.gemini_resolver.generate_content_with_fallback", side_effect=fake_gen):
+        translated = _translate_segments_with_gemini(many_segs, api_key="AIzaMock1234567890", source_language="ur")
+
+    assert len(translated) == 30
+    for i, t in enumerate(translated):
+        assert t.start == many_segs[i].start
+        assert t.end == many_segs[i].end
+        assert t.text == f"Sentence {round(many_segs[i].start, 2)}"

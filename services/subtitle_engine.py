@@ -367,53 +367,58 @@ def _translate_segments_with_gemini(
 ) -> list[TranscriptionSegment]:
     from services.gemini_resolver import generate_content_with_fallback
 
-    batch_payload = [
-        {"i": idx, "start": round(s.start, 2), "end": round(s.end, 2), "text": s.text}
-        for idx, s in enumerate(segments)
-    ]
-    prompt = (
-        f"You are an expert film translator and subtitle editor. "
-        f"Translate the following timestamped subtitle segments from {source_language} into concise, "
-        "accurate, natural English subtitles for video overlay.\n\n"
-        "Rules:\n"
-        "1. Output strictly valid JSON format: a list of objects with keys 'i', 'start', 'end', and 'text'.\n"
-        "2. The 'text' MUST be strictly in English only. NEVER include any Urdu or foreign non-Latin characters.\n"
-        "3. Preserve the exact 'start' and 'end' timestamps for each segment 'i'.\n"
-        "4. Keep each subtitle line concise (5 to 7 words where possible).\n\n"
-        f"Input Segments ({source_language}):\n{json.dumps(batch_payload, separators=(',', ':'), ensure_ascii=False)}"
-    )
+    BATCH_SIZE = 25
+    translated: list[TranscriptionSegment] = []
 
-    resp, _ = generate_content_with_fallback(
-        api_key=api_key,
-        contents=prompt,
-        generation_config={"response_mime_type": "application/json", "temperature": 0.2},
-        timeout=45.0,
-    )
-
-    raw_text = (resp.text or "").strip()
-    if "```json" in raw_text:
-        raw_text = raw_text.split("```json", 1)[1].split("```", 1)[0].strip()
-    elif "```" in raw_text:
-        raw_text = raw_text.split("```", 1)[1].split("```", 1)[0].strip()
-
-    data = json.loads(raw_text)
-    mapping = {item["i"]: item["text"] for item in data if "i" in item and "text" in item}
-
-    translated = []
-    for idx, s in enumerate(segments):
-        t_text = mapping.get(idx, "")
-        if not t_text:
-            t_text = sanitize_english_text(s.text)
-        translated.append(
-            TranscriptionSegment(
-                start=s.start,
-                end=s.end,
-                text=t_text,
-                words=[],
-                avg_logprob=s.avg_logprob,
-                no_speech_prob=s.no_speech_prob,
-            )
+    for batch_start in range(0, len(segments), BATCH_SIZE):
+        batch = segments[batch_start : batch_start + BATCH_SIZE]
+        batch_payload = [
+            {"i": idx, "start": round(s.start, 2), "end": round(s.end, 2), "text": s.text}
+            for idx, s in enumerate(batch)
+        ]
+        prompt = (
+            f"You are an expert film translator and subtitle editor. "
+            f"Translate the following timestamped subtitle segments from {source_language} into concise, "
+            "accurate, natural English subtitles for video overlay.\n\n"
+            "Rules:\n"
+            "1. Output strictly valid JSON format: a list of objects with keys 'i', 'start', 'end', and 'text'.\n"
+            "2. The 'text' MUST be strictly in English only. NEVER include any Urdu or foreign non-Latin characters.\n"
+            "3. Preserve the exact 'start' and 'end' timestamps for each segment 'i' (1-to-1 alignment).\n"
+            "4. Keep each subtitle line concise (5 to 7 words where possible).\n\n"
+            f"Input Segments ({source_language}):\n{json.dumps(batch_payload, separators=(',', ':'), ensure_ascii=False)}"
         )
+
+        resp, _ = generate_content_with_fallback(
+            api_key=api_key,
+            contents=prompt,
+            generation_config={"response_mime_type": "application/json", "temperature": 0.2},
+            timeout=45.0,
+        )
+
+        raw_text = (resp.text or "").strip()
+        if "```json" in raw_text:
+            raw_text = raw_text.split("```json", 1)[1].split("```", 1)[0].strip()
+        elif "```" in raw_text:
+            raw_text = raw_text.split("```", 1)[1].split("```", 1)[0].strip()
+
+        data = json.loads(raw_text)
+        mapping = {int(item["i"]): item["text"] for item in data if isinstance(item, dict) and "i" in item and "text" in item}
+
+        for idx, s in enumerate(batch):
+            t_text = mapping.get(idx, "")
+            if not t_text:
+                t_text = sanitize_english_text(s.text)
+            translated.append(
+                TranscriptionSegment(
+                    start=s.start,
+                    end=s.end,
+                    text=t_text,
+                    words=[],
+                    avg_logprob=s.avg_logprob,
+                    no_speech_prob=s.no_speech_prob,
+                )
+            )
+
     return translated
 
 

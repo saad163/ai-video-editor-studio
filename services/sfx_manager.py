@@ -203,7 +203,15 @@ class SFXManager:
 
     def __init__(self, sfx_dir: Optional[Path] = None) -> None:
         cfg = get_config()
-        self.sfx_dir = Path(sfx_dir) if sfx_dir is not None else (cfg.project_root / "assets" / "sfx")
+        if sfx_dir is not None:
+            self.sfx_dir = Path(sfx_dir)
+        else:
+            bundled_sfx = cfg.bundle_dir / "assets" / "sfx"
+            writable_sfx = cfg.project_root / "assets" / "sfx"
+            if bundled_sfx.exists() and any(bundled_sfx.glob("*.wav")):
+                self.sfx_dir = bundled_sfx
+            else:
+                self.sfx_dir = writable_sfx
         self.ensure_default_sfx_library()
 
     def ensure_default_sfx_library(self) -> dict[str, Path]:

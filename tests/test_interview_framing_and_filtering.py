@@ -299,6 +299,31 @@ def test_alternating_two_person_conversational_shots_and_solo_rejection():
     assert verified[0].is_man_to_man_interview is True
 
 
+def test_crowd_shot_rejected_in_strict_man_to_man_mode():
+    """Verify crowd/event shots (>3 faces) are strictly rejected as non-man-to-man."""
+    crowd = np.zeros((360, 640, 3), dtype=np.uint8)
+    crowd[:] = [30, 30, 35]
+    # Draw 5 small/medium faces across the frame (crowd)
+    for cx in (80, 190, 310, 430, 550):
+        cv2.ellipse(crowd, (cx, 140), (35, 45), 0, 0, 360, (140, 170, 220), -1)
+
+    res = evaluate_interview_framing(crowd)
+    assert res["face_count"] >= 4
+    assert res["is_two_person"] is False
+    assert res["is_interview"] is False
+
+    scanner = InterviewScanner(api_key="mock_key")
+    seg_crowd = InterviewSegment(1, 0.0, 15.0, 15.0, "00:00", "00:15", "Street Crowd Event")
+    with patch("services.interview_scanner.extract_video_frame", return_value=crowd), \
+         patch("pathlib.Path.is_file", return_value=True):
+        verified = scanner._verify_segments_framing(
+            video_path=Path("crowd.mp4"),
+            segments=[seg_crowd],
+            filter_mode="strict",
+        )
+    assert verified == []
+
+
 def test_interview_candidates_sqlite_cache():
     """Verify SQLite persistent caching properly stores and isolates candidates by filter_mode."""
     video_hash = "testhash_12345678"

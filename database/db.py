@@ -444,7 +444,7 @@ def insert_scene_match_cache(
 def get_cached_interview_candidates(
     video_hash: str,
     filter_mode: str = "strict",
-    filter_version: str = "v3_strict_man_to_man",
+    filter_version: str = "v4_strict_man_to_man_dialogue",
 ) -> sqlite3.Row | None:
     """
     Fetch cached interview segment candidates for given video hash, filter mode, and filter version.
@@ -465,7 +465,7 @@ def insert_interview_candidates_cache(
     segments_json: str,
     filter_mode: str = "strict",
     model_used: str = "",
-    filter_version: str = "v3_strict_man_to_man",
+    filter_version: str = "v4_strict_man_to_man_dialogue",
 ) -> int:
     """Store scanned interview candidate segments in persistent SQLite cache with filter versioning."""
     with get_connection() as conn:

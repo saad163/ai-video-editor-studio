@@ -202,25 +202,46 @@ def chunk_segments(
 
     for seg in segments:
         words = seg.words
-        # If we have word timestamps, chunk by words precisely
-        if words and len(words) > max_words:
-            for i in range(0, len(words), max_words):
-                w_slice = words[i : i + max_words]
-                chunk_text = " ".join(w.word.strip() for w in w_slice).strip()
-                chunk_start = w_slice[0].start
-                chunk_end = w_slice[-1].end
-                if chunk_end <= chunk_start:
-                    chunk_end = chunk_start + 0.5
-                chunked.append(
-                    TranscriptionSegment(
-                        start=chunk_start,
-                        end=chunk_end,
-                        text=chunk_text,
-                        words=w_slice,
-                        avg_logprob=seg.avg_logprob,
-                        no_speech_prob=seg.no_speech_prob,
+        # If we have word timestamps, chunk by words AND pause/duration boundaries for exact voice sync
+        if words and (len(words) > max_words or seg.duration > max_duration):
+            cur_slice: list[WordTimestamp] = []
+            for w in words:
+                pause_gap = (w.start - cur_slice[-1].end) if cur_slice else 0.0
+                would_exceed_words = len(cur_slice) >= max_words
+                would_exceed_dur = bool(cur_slice and (w.end - cur_slice[0].start) > max_duration)
+                if cur_slice and (would_exceed_words or would_exceed_dur or pause_gap > 0.75):
+                    chunk_text = " ".join(cw.word.strip() for cw in cur_slice).strip()
+                    chunk_start = cur_slice[0].start
+                    chunk_end = max(chunk_start + 0.15, cur_slice[-1].end)
+                    if chunk_text:
+                        chunked.append(
+                            TranscriptionSegment(
+                                start=chunk_start,
+                                end=chunk_end,
+                                text=chunk_text,
+                                words=cur_slice,
+                                avg_logprob=seg.avg_logprob,
+                                no_speech_prob=seg.no_speech_prob,
+                            )
+                        )
+                    cur_slice = [w]
+                else:
+                    cur_slice.append(w)
+            if cur_slice:
+                chunk_text = " ".join(cw.word.strip() for cw in cur_slice).strip()
+                chunk_start = cur_slice[0].start
+                chunk_end = max(chunk_start + 0.15, cur_slice[-1].end)
+                if chunk_text:
+                    chunked.append(
+                        TranscriptionSegment(
+                            start=chunk_start,
+                            end=chunk_end,
+                            text=chunk_text,
+                            words=cur_slice,
+                            avg_logprob=seg.avg_logprob,
+                            no_speech_prob=seg.no_speech_prob,
+                        )
                     )
-                )
         else:
             text_words = seg.text.strip().split()
             if len(text_words) > max_words:

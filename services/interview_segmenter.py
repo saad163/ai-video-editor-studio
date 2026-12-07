@@ -17,13 +17,14 @@ from typing import Optional, Callable
 import numpy as np
 from PIL import Image
 
+from utils.config import get_config
 from utils.logger import get_logger
 from core.ffmpeg_wrapper import _ff
 
 logger = get_logger(__name__)
 
-# Ensure u2net models are stored and loaded from the project temp directory
-_TEMP_MODELS_DIR = Path(__file__).resolve().parent.parent / "temp" / "models"
+# Ensure u2net models are stored and loaded from the runtime temp directory
+_TEMP_MODELS_DIR = get_config().temp_dir / "models"
 _TEMP_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("U2NET_HOME", str(_TEMP_MODELS_DIR))
 

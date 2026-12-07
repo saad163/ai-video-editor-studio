@@ -185,6 +185,8 @@ class InterviewCompiler:
             project_id=project_id,
             language=self.cfg.language,
             task="transcribe",
+            word_timestamps=True,
+            chunk_subtitles=True,
             progress_cb=_whisp_cb,
         )
         self._audio_progress(100)
@@ -402,18 +404,34 @@ class InterviewCompiler:
 
         new_segments = []
         for seg in transcription.segments:
-            # Check if this subtitle segment falls within any interview clip window
-            is_inside_interview = False
+            # Trim/split subtitle segments cleanly around active interview windows
+            pieces = [(seg.start, seg.end)]
             for c in confirmed_clips:
                 t_start = c["target_start_sec"]
                 t_end = c["target_end_sec"]
-                # If there is substantial overlap between subtitle segment and interview window
-                if max(seg.start, t_start) < min(seg.end, t_end):
-                    is_inside_interview = True
-                    break
+                next_pieces = []
+                for p_s, p_e in pieces:
+                    if p_e <= t_start or p_s >= t_end:
+                        next_pieces.append((p_s, p_e))
+                    else:
+                        if t_start - p_s >= 0.25:
+                            next_pieces.append((p_s, t_start))
+                        if p_e - t_end >= 0.25:
+                            next_pieces.append((t_end, p_e))
+                pieces = next_pieces
 
-            if not is_inside_interview:
-                new_segments.append(seg)
+            for p_s, p_e in pieces:
+                if p_e - p_s >= 0.25:
+                    new_segments.append(
+                        type(seg)(
+                            start=round(p_s, 3),
+                            end=round(p_e, 3),
+                            text=seg.text,
+                            words=[w for w in (getattr(seg, "words", None) or []) if w.start >= p_s - 0.05 and w.end <= p_e + 0.05],
+                            avg_logprob=getattr(seg, "avg_logprob", 0.0),
+                            no_speech_prob=getattr(seg, "no_speech_prob", 0.0),
+                        )
+                    )
 
         return TranscriptionResult(
             audio_path=transcription.audio_path,

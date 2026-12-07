@@ -88,7 +88,8 @@ def ensure_sample_assets() -> Path:
     Organizes sample footage in `assets/sample_footage/` and reference UI in `assets/reference_ui/`.
     Returns the Path to `assets/sample_footage/`.
     """
-    root = Path(__file__).resolve().parent.parent
+    from utils.config import get_config
+    root = get_config().project_root
     sample_dir = root / "assets" / "sample_footage"
     ref_dir = root / "assets" / "reference_ui"
 
