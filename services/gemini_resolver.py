@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 # Maximum cap for any rate limit sleep delay to prevent deadlocks
 MAX_RETRY_DELAY: float = 30.0
 
-# Disallowed model substrings (TTS, audio-only, embeddings, gemma, custom, deprecated)
+# Disallowed model substrings (TTS, audio-only, embeddings, gemma, custom, deprecated, image/robotics/computer-use)
 DISALLOWED_MODEL_PATTERNS: list[str] = [
     "-tts",
     "tts-",
@@ -48,6 +48,13 @@ DISALLOWED_MODEL_PATTERNS: list[str] = [
     "medlm",
     "custom",
     "deprecated",
+    "-image",
+    "nano-banana",
+    "robotics",
+    "computer-use",
+    "-transcribe",
+    "-omni",
+    "gemini-4-",
 ]
 
 # Ordered priority list of Google's verified active generation models
@@ -349,7 +356,12 @@ def generate_content_with_fallback(
 
             def _call_model():
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-                future = executor.submit(model.generate_content, contents)
+                def _invoke():
+                    try:
+                        return model.generate_content(contents, request_options={"timeout": timeout})
+                    except TypeError:
+                        return model.generate_content(contents)
+                future = executor.submit(_invoke)
                 try:
                     return future.result(timeout=timeout)
                 except (concurrent.futures.TimeoutError, TimeoutError):
@@ -429,7 +441,7 @@ def generate_content_with_fallback(
         if m not in tried_models and m not in _SESSION_UNAVAILABLE_MODELS and is_valid_text_vision_model(m)
     ]
 
-    for model_name in remaining_candidates:
+    for model_name in remaining_candidates[:3]:
         tried_models.append(model_name)
         try:
             logger.info("Attempting discovered Gemini model '%s' (timeout=%.1fs)...", model_name, timeout)
@@ -437,7 +449,12 @@ def generate_content_with_fallback(
 
             def _call_discovered():
                 executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-                future = executor.submit(model.generate_content, contents)
+                def _invoke_disc():
+                    try:
+                        return model.generate_content(contents, request_options={"timeout": timeout})
+                    except TypeError:
+                        return model.generate_content(contents)
+                future = executor.submit(_invoke_disc)
                 try:
                     return future.result(timeout=timeout)
                 except (concurrent.futures.TimeoutError, TimeoutError):

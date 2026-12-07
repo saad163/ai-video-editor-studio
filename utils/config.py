@@ -160,23 +160,74 @@ def reload_config() -> AppConfig:
 # Logging setup (call once from main.py)
 # ─────────────────────────────────────────────────────────────────────────────
 
+class _FlushingFileHandler(logging.FileHandler):
+    """FileHandler that immediately flushes to disk on every log record for crash-safe live logging."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        super().emit(record)
+        try:
+            self.flush()
+        except Exception:
+            pass
+
+
+def _install_crash_hooks() -> None:
+    """Install sys.excepthook and threading.excepthook so uncaught errors are always logged to disk."""
+    crash_logger = logging.getLogger("crash")
+
+    def _sys_excepthook(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        crash_logger.critical("Uncaught exception", exc_info=(exc_type, exc_value, exc_tb))
+        for handler in logging.getLogger().handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
+
+    def _threading_excepthook(args):
+        if issubclass(args.exc_type, KeyboardInterrupt):
+            return
+        thread_name = getattr(args.thread, "name", "<unknown>")
+        crash_logger.critical(
+            "Uncaught exception in thread '%s'",
+            thread_name,
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+        for handler in logging.getLogger().handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
+
+    sys.excepthook = _sys_excepthook
+    import threading
+    threading.excepthook = _threading_excepthook
+
+
 def setup_logging() -> None:
-    """Configure root logger based on config LOG_LEVEL."""
+    """Configure root logger with immediate-flush file logging and crash hooks."""
     cfg = get_config()
-    log_dir = PROJECT_ROOT / "logs"
-    log_dir.mkdir(exist_ok=True)
+    log_dir = cfg.project_root / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    handlers: list[logging.Handler] = [
+        _FlushingFileHandler(log_dir / "app.log", encoding="utf-8"),
+    ]
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler())
 
     logging.basicConfig(
         level=getattr(logging, cfg.log_level, logging.INFO),
         format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
-        handlers=[
-            logging.StreamHandler(),                                    # Console
-            logging.FileHandler(log_dir / "app.log", encoding="utf-8"),  # File
-        ],
+        handlers=handlers,
+        force=True,
     )
     logging.getLogger("faster_whisper").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    _install_crash_hooks()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -30,8 +30,26 @@ from database.db import init_db
 
 # ── PySide6 ───────────────────────────────────────────────────────────────────
 from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QtMsgType, qInstallMessageHandler
 from PySide6.QtGui import QFont, QPalette, QColor
+
+
+def _qt_message_handler(msg_type: QtMsgType, context, message: str) -> None:
+    """Forward Qt warnings, criticals, and fatals to the persistent log file."""
+    qt_logger = logging.getLogger("Qt")
+    if msg_type == QtMsgType.QtDebugMsg:
+        qt_logger.debug("%s", message)
+    elif msg_type == QtMsgType.QtInfoMsg:
+        qt_logger.info("%s", message)
+    elif msg_type == QtMsgType.QtWarningMsg:
+        qt_logger.warning("%s", message)
+    elif msg_type == QtMsgType.QtCriticalMsg:
+        qt_logger.error("%s", message)
+    elif msg_type == QtMsgType.QtFatalMsg:
+        qt_logger.critical("%s", message)
+
+
+qInstallMessageHandler(_qt_message_handler)
 
 # ── UI Components & Stylesheet ───────────────────────────────────────────────
 from ui.styles.theme import GLOBAL_STYLESHEET

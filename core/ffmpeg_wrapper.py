@@ -1018,11 +1018,23 @@ def concatenate_clips(
         sub_fp = str(subtitle_path.resolve()).replace("\\", "/")
         sub_fp = re.sub(r"^([A-Za-z]):/", r"\1\\:/", sub_fp)
         sub_fp = sub_fp.replace("'", r"\'").replace("[", r"\[").replace("]", r"\]")
+
+        # Check for bundled or project-local fonts directory for libass
+        cfg = get_config()
+        fonts_opt = ""
+        for fdir in (cfg.bundle_dir / "assets" / "fonts", cfg.project_root / "assets" / "fonts"):
+            if fdir.exists() and (any(fdir.glob("*.ttf")) or any(fdir.glob("*.otf"))):
+                fdir_fp = str(fdir.resolve()).replace("\\", "/")
+                fdir_fp = re.sub(r"^([A-Za-z]):/", r"\1\\:/", fdir_fp)
+                fdir_fp = fdir_fp.replace("'", r"\'").replace("[", r"\[").replace("]", r"\]")
+                fonts_opt = f":fontsdir='{fdir_fp}'"
+                break
+
         ext = subtitle_path.suffix.lower()
         if ext == ".ass":
-            vf_parts.append(f"ass='{sub_fp}'")
+            vf_parts.append(f"ass='{sub_fp}'{fonts_opt}")
         else:
-            vf_parts.append(f"subtitles='{sub_fp}'")
+            vf_parts.append(f"subtitles='{sub_fp}'{fonts_opt}")
 
     vf_str = ",".join(vf_parts) if vf_parts else None
 

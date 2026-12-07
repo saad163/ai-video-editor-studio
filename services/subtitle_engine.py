@@ -364,13 +364,20 @@ def _translate_segments_with_gemini(
     segments: list[TranscriptionSegment],
     api_key: str,
     source_language: str,
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> list[TranscriptionSegment]:
     from services.gemini_resolver import generate_content_with_fallback
 
     BATCH_SIZE = 25
     translated: list[TranscriptionSegment] = []
+    total_batches = max(1, (len(segments) + BATCH_SIZE - 1) // BATCH_SIZE)
 
-    for batch_start in range(0, len(segments), BATCH_SIZE):
+    for batch_idx, batch_start in enumerate(range(0, len(segments), BATCH_SIZE), start=1):
+        if progress_cb:
+            try:
+                progress_cb(f"Translating subtitles to English (batch {batch_idx}/{total_batches})...")
+            except Exception:
+                pass
         batch = segments[batch_start : batch_start + BATCH_SIZE]
         batch_payload = [
             {"i": idx, "start": round(s.start, 2), "end": round(s.end, 2), "text": s.text}
@@ -427,6 +434,7 @@ def translate_and_sanitize_to_english(
     gemini_api_key: Optional[str] = None,
     source_language: str = "ur",
     audio_path: Optional[Path] = None,
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> list[TranscriptionSegment]:
     """
     Translates non-English subtitle segments to English and sanitizes the output.
@@ -445,14 +453,18 @@ def translate_and_sanitize_to_english(
         from services.gemini_matcher import SmartSceneMatcher
         if SmartSceneMatcher.is_api_key_valid(api_key):
             try:
-                translated = _translate_segments_with_gemini(segments, api_key, source_language)
+                translated = _translate_segments_with_gemini(
+                    segments, api_key, source_language, progress_cb=progress_cb
+                )
                 if translated and len(translated) == len(segments):
                     # Retry any individual segments that still contain non-Latin script
                     leftover_idxs = [i for i, seg in enumerate(translated) if has_non_latin_script(seg.text)]
                     if leftover_idxs:
                         try:
                             retry_input = [segments[i] for i in leftover_idxs]
-                            retried = _translate_segments_with_gemini(retry_input, api_key, source_language)
+                            retried = _translate_segments_with_gemini(
+                                retry_input, api_key, source_language, progress_cb=progress_cb
+                            )
                             for pos, orig_i in enumerate(leftover_idxs):
                                 if pos < len(retried) and not has_non_latin_script(retried[pos].text):
                                     translated[orig_i] = retried[pos]
@@ -462,23 +474,20 @@ def translate_and_sanitize_to_english(
             except Exception as e:
                 logger.warning("Gemini subtitle translation failed (%s), falling back to offline translator", e)
 
-    # 2. Try Whisper translation if audio exists
+    # 2. Check cached Whisper translation ONLY (never block Stage 2 with a fresh 30-min CPU re-transcribe)
     if audio_path and Path(audio_path).exists():
         try:
-            from services.transcriber import TranscriptionService
-            ts = TranscriptionService()
-            whisper_res = ts.transcribe(
-                Path(audio_path),
-                language=source_language,
-                task="translate",
-                chunk_subtitles=True,
-                max_words_per_chunk=6,
-                use_cache=True,
-            )
-            if whisper_res and whisper_res.segments:
-                return _sanitize_segment_list(whisper_res.segments)
+            from database.db import get_cached_transcription
+            from utils.file_helpers import compute_file_hash
+            file_hash = compute_file_hash(Path(audio_path))
+            cached_tl = get_cached_transcription(file_hash, task="translate")
+            if cached_tl and cached_tl.get("segments_json"):
+                from services.transcriber import _parse_segments_json
+                cached_segs = _parse_segments_json(cached_tl["segments_json"])
+                if cached_segs:
+                    return _sanitize_segment_list(cached_segs)
         except Exception as we:
-            logger.debug("Whisper translation fallback skipped or failed: %s", we)
+            logger.debug("Cached Whisper translation lookup skipped: %s", we)
 
     # 3. Deterministic offline translation dictionary & sanitization fallback
     fallback_segments = []
@@ -596,6 +605,7 @@ class SubtitleEngine:
 
         self.word_highlight = word_highlight
         self.max_chars_per_line = max_chars_per_line
+        self._english_cache: dict[tuple[int, int, str, bool], list[TranscriptionSegment]] = {}
 
         logger.info(
             "SubtitleEngine configured: Font=%s (%dpt), Primary=%s, BorderStyle=%d (Box=%s), Alignment=%d",
@@ -604,11 +614,47 @@ class SubtitleEngine:
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
+    def _prepare_segments(
+        self,
+        transcription: TranscriptionResult,
+        do_english: bool,
+        progress_cb: Optional[Callable[[str], None]] = None,
+    ) -> list[TranscriptionSegment]:
+        cache_key = (
+            id(transcription),
+            len(transcription.segments),
+            (transcription.language or "").lower(),
+            bool(do_english),
+        )
+        if cache_key in self._english_cache:
+            return list(self._english_cache[cache_key])
+
+        segments = list(transcription.segments)
+        if do_english and (
+            has_non_latin_script_in_segments(segments)
+            or (transcription.language and transcription.language.lower() not in ("en", "english"))
+        ):
+            segments = translate_and_sanitize_to_english(
+                segments,
+                gemini_api_key=self.gemini_api_key,
+                source_language=transcription.language or "ur",
+                audio_path=getattr(transcription, "audio_path", None),
+                progress_cb=progress_cb,
+            )
+        if do_english:
+            segments = _sanitize_segment_list(list(segments))
+        else:
+            segments = enforce_non_overlapping_cues(list(segments))
+
+        self._english_cache[cache_key] = list(segments)
+        return segments
+
     def generate_ass(
         self,
         transcription: TranscriptionResult,
         output_path: Path,
         ensure_english: Optional[bool] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> Path:
         """
         Write an ASS subtitle file from *transcription* to *output_path*.
@@ -619,20 +665,13 @@ class SubtitleEngine:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         do_english = self.ensure_english if ensure_english is None else ensure_english
-        segments = transcription.segments
-        if do_english and (has_non_latin_script_in_segments(segments) or (transcription.language and transcription.language.lower() not in ("en", "english"))):
-            segments = translate_and_sanitize_to_english(
-                segments,
-                gemini_api_key=self.gemini_api_key,
-                source_language=transcription.language or "ur",
-                audio_path=getattr(transcription, "audio_path", None),
-            )
-        if do_english:
-            # Final ironclad English-only gate: strip any remaining non-Latin chars & drop empty cues
-            segments = _sanitize_segment_list(list(segments))
-        else:
-            segments = enforce_non_overlapping_cues(list(segments))
+        segments = self._prepare_segments(transcription, do_english, progress_cb=progress_cb)
 
+        if progress_cb:
+            try:
+                progress_cb("Writing ASS subtitle styling file...")
+            except Exception:
+                pass
         content = self._build_ass(segments)
         output_path.write_text(content, encoding="utf-8-sig")
 
@@ -647,25 +686,14 @@ class SubtitleEngine:
         transcription: TranscriptionResult,
         output_path: Path,
         ensure_english: Optional[bool] = None,
+        progress_cb: Optional[Callable[[str], None]] = None,
     ) -> Path:
         """Write a plain SRT subtitle file (strictly English). Returns *output_path*."""
         output_path = Path(output_path).resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         do_english = self.ensure_english if ensure_english is None else ensure_english
-        segments = transcription.segments
-        if do_english and (has_non_latin_script_in_segments(segments) or (transcription.language and transcription.language.lower() not in ("en", "english"))):
-            segments = translate_and_sanitize_to_english(
-                segments,
-                gemini_api_key=self.gemini_api_key,
-                source_language=transcription.language or "ur",
-                audio_path=getattr(transcription, "audio_path", None),
-            )
-        if do_english:
-            # Final ironclad English-only gate: strip any remaining non-Latin chars & drop empty cues
-            segments = _sanitize_segment_list(list(segments))
-        else:
-            segments = enforce_non_overlapping_cues(list(segments))
+        segments = self._prepare_segments(transcription, do_english, progress_cb=progress_cb)
 
         lines: list[str] = []
         for idx, seg in enumerate(segments, start=1):

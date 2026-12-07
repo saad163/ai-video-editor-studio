@@ -334,7 +334,9 @@ class VideoRenderWorker(QThread):
 
             # ── Step 2: Subtitle Engine ───────────────────────────────────────
             self.step_changed.emit("Generating Subtitles")
+            self._emit_video_progress(2)
             self.status_message.emit("Compiling ASS subtitle styling...")
+            logger.info("Stage 2: Compiling ASS/SRT subtitles (segments=%d, lang=%s)", result.segment_count, result.language)
 
             sub_engine = SubtitleEngine(
                 text_color=self.text_color,
@@ -358,11 +360,22 @@ class VideoRenderWorker(QThread):
                 ensure_english=True,
             )
             ass_path = cfg.temp_cache_dir / f"project_{project_id}_subs.ass"
-            sub_engine.generate_ass(result, ass_path, ensure_english=True)
+            sub_engine.generate_ass(
+                result,
+                ass_path,
+                ensure_english=True,
+                progress_cb=self.status_message.emit,
+            )
 
             # Also generate SRT alongside output for client reference
             srt_path = self.output_path.parent / f"{self.output_path.stem}.srt"
-            sub_engine.generate_srt(result, srt_path)
+            sub_engine.generate_srt(
+                result,
+                srt_path,
+                progress_cb=self.status_message.emit,
+            )
+            self._emit_video_progress(5)
+            logger.info("Stage 2: Subtitle files generated (%s, %s)", ass_path.name, srt_path.name)
 
             if self._is_cancelled:
                 return
@@ -709,7 +722,7 @@ class VideoRenderWorker(QThread):
 
             # Generate subtitles for this part
             ass_path = cfg.temp_cache_dir / f"project_{project_id}_part_{part_num}_subs.ass"
-            sub_engine.generate_ass(result, ass_path)
+            sub_engine.generate_ass(result, ass_path, progress_cb=self.status_message.emit)
 
             if self._is_cancelled:
                 return
