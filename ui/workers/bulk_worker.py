@@ -108,6 +108,7 @@ class BulkQueueWorker(QThread):
         total_jobs = len(self.jobs)
         success_count = 0
         fail_count = 0
+        shared_transcriber = TranscriptionService()
 
         self.status_message.emit(f"Starting bulk queue: {total_jobs} video(s) queued.")
         self.batch_progress.emit(0, total_jobs)
@@ -193,9 +194,8 @@ class BulkQueueWorker(QThread):
                 if not job.audio_path.exists():
                     raise FileNotFoundError(f"Audio file not found: {job.audio_path}")
 
-                # ── Step 1: Whisper Transcription ─────────────────────────────
-                transcriber = TranscriptionService()
-                result: TranscriptionResult = transcriber.transcribe(
+                # ── Step 1: Whisper Transcription (shared pooled model) ───────
+                result: TranscriptionResult = shared_transcriber.transcribe(
                     job.audio_path,
                     project_id=project_id,
                     language="en",
@@ -304,12 +304,23 @@ class BulkQueueWorker(QThread):
                         "Ensure the Assets folder contains valid image or video files."
                     )
 
-                total_segs = len(visual_slots)
-                for i, slot in enumerate(visual_slots):
-                    if self._is_cancelled:
-                        break
-                    clip_file = clips_dir / f"clip_{i:03d}.mp4"
+                import concurrent.futures
+                import gc
+                import shutil
+                import threading
+                from utils.hardware import detect_hardware
 
+                total_segs = len(visual_slots)
+                clip_paths_ordered: list[Optional[Path]] = [None] * total_segs
+                done_cnt = {"n": 0}
+                prog_lock = threading.Lock()
+                hw = detect_hardware()
+                max_workers = min(hw.recommended_ffmpeg_workers, max(1, total_segs))
+
+                def _render_bulk_slot(i: int, slot) -> Path:
+                    clip_file = clips_dir / f"clip_{i:03d}.mp4"
+                    if self._is_cancelled:
+                        return clip_file
                     if slot.media_type == "image":
                         build_ken_burns_clip(
                             image_path=slot.source_path,
@@ -328,10 +339,19 @@ class BulkQueueWorker(QThread):
                             target_duration=slot.duration,
                             keep_audio=False,
                         )
-                    clip_paths.append(clip_file)
+                    with prog_lock:
+                        done_cnt["n"] += 1
+                        clip_pct = 50 + int(done_cnt["n"] / max(total_segs, 1) * 35)
+                        self.job_progress.emit(row_idx, min(clip_pct, 85), f"Rendering clip {done_cnt['n']}/{total_segs}...")
+                    return clip_file
 
-                    clip_pct = 50 + int((i + 1) / total_segs * 35)
-                    self.job_progress.emit(row_idx, min(clip_pct, 85), f"Rendering clip {i + 1}/{total_segs}...")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futs = {pool.submit(_render_bulk_slot, i, slot): i for i, slot in enumerate(visual_slots)}
+                    for fut in concurrent.futures.as_completed(futs):
+                        idx = futs[fut]
+                        clip_paths_ordered[idx] = fut.result()
+
+                clip_paths = [p for p in clip_paths_ordered if p is not None]
 
                 if self._is_cancelled:
                     update_project_status(project_id, "cancelled")
@@ -354,6 +374,12 @@ class BulkQueueWorker(QThread):
                     total_duration=total_audio_dur,
                     resolution=job.resolution,
                 )
+                try:
+                    if clips_dir.exists():
+                        shutil.rmtree(clips_dir, ignore_errors=True)
+                except Exception:
+                    pass
+                gc.collect()
 
                 try:
                     import shutil

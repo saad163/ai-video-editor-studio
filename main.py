@@ -71,6 +71,12 @@ def main() -> None:
     init_db()
     from utils.file_helpers import ensure_sample_assets
     ensure_sample_assets()
+    try:
+        from core.ffmpeg_wrapper import _ff
+        from utils.hardware import detect_hardware
+        detect_hardware(ffmpeg_bin=_ff(), compute_device_pref=cfg.compute_device)
+    except Exception as hw_err:
+        logger.warning("Startup hardware probe skipped: %s", hw_err)
     logger.info("Database & sample assets ready.")
 
     # ── PySide6 Application ───────────────────────────────────────────────────

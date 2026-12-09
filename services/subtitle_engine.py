@@ -319,6 +319,13 @@ def enforce_non_overlapping_cues(segments: list[TranscriptionSegment]) -> list[T
                 words=getattr(seg, "words", []) or [],
                 avg_logprob=getattr(seg, "avg_logprob", 0.0),
                 no_speech_prob=getattr(seg, "no_speech_prob", 0.0),
+                segment_id=getattr(seg, "segment_id", ""),
+                source_audio_hash=getattr(seg, "source_audio_hash", ""),
+                original_text=getattr(seg, "original_text", ""),
+                source_language=getattr(seg, "source_language", ""),
+                model_used=getattr(seg, "model_used", ""),
+                task_used=getattr(seg, "task_used", ""),
+                pipeline_version=getattr(seg, "pipeline_version", "v4"),
             )
         )
 
@@ -337,7 +344,7 @@ def _sanitize_segment_list(segments: list[TranscriptionSegment]) -> list[Transcr
         if clean_text.lower() == prev_text.lower():
             continue
         start_t = max(0.0, s.start)
-        end_t = max(start_t + 0.2, s.end)
+        end_t = max(start_t + 0.05, s.end)
         sanitized_words = []
         for w in (getattr(s, "words", None) or []):
             w_clean = sanitize_english_text(getattr(w, "word", ""))
@@ -353,6 +360,13 @@ def _sanitize_segment_list(segments: list[TranscriptionSegment]) -> list[Transcr
                 words=sanitized_words,
                 avg_logprob=s.avg_logprob,
                 no_speech_prob=s.no_speech_prob,
+                segment_id=getattr(s, "segment_id", ""),
+                source_audio_hash=getattr(s, "source_audio_hash", ""),
+                original_text=getattr(s, "original_text", ""),
+                source_language=getattr(s, "source_language", ""),
+                model_used=getattr(s, "model_used", ""),
+                task_used=getattr(s, "task_used", ""),
+                pipeline_version=getattr(s, "pipeline_version", "v4"),
             )
         )
         prev_text = clean_text
@@ -409,12 +423,68 @@ def _translate_segments_with_gemini(
             raw_text = raw_text.split("```", 1)[1].split("```", 1)[0].strip()
 
         data = json.loads(raw_text)
-        mapping = {int(item["i"]): item["text"] for item in data if isinstance(item, dict) and "i" in item and "text" in item}
+        if not isinstance(data, list):
+            raise ValueError(f"Gemini translation batch {batch_idx} did not return a JSON list.")
+
+        mapping: dict[int, str] = {}
+        seen_ids: set[int] = set()
+        for item in data:
+            if not isinstance(item, dict) or "i" not in item or "text" not in item:
+                continue
+            seg_id = int(item["i"])
+            if seg_id < 0 or seg_id >= len(batch):
+                raise ValueError(f"Gemini translation batch {batch_idx} returned out-of-range segment ID {seg_id}.")
+            if seg_id in seen_ids:
+                raise ValueError(f"Gemini translation batch {batch_idx} returned duplicate segment ID {seg_id}.")
+            seen_ids.add(seg_id)
+            mapping[seg_id] = str(item["text"]).strip()
+
+        missing_ids = [idx for idx in range(len(batch)) if idx not in mapping or not mapping[idx]]
+        if missing_ids:
+            # Bounded 1-time retry for only the invalid/missing segments
+            retry_payload = [
+                {"i": idx, "start": round(batch[idx].start, 2), "end": round(batch[idx].end, 2), "text": batch[idx].text}
+                for idx in missing_ids
+            ]
+            retry_prompt = (
+                f"Translate ONLY these missing segments from {source_language} to concise, faithful English. "
+                "Output strictly valid JSON list of objects with keys 'i' and 'text', preserving exact 'i' values.\n\n"
+                f"{json.dumps(retry_payload, separators=(',', ':'), ensure_ascii=False)}"
+            )
+            retry_resp, _ = generate_content_with_fallback(
+                api_key=api_key,
+                contents=retry_prompt,
+                generation_config={"response_mime_type": "application/json", "temperature": 0.1},
+                timeout=30.0,
+            )
+            retry_raw = (retry_resp.text or "").strip()
+            if "```json" in retry_raw:
+                retry_raw = retry_raw.split("```json", 1)[1].split("```", 1)[0].strip()
+            elif "```" in retry_raw:
+                retry_raw = retry_raw.split("```", 1)[1].split("```", 1)[0].strip()
+            retry_data = json.loads(retry_raw)
+            if not isinstance(retry_data, list):
+                raise ValueError(f"Gemini retry batch {batch_idx} did not return a JSON list.")
+            retry_seen: set[int] = set()
+            for item in retry_data:
+                if not isinstance(item, dict) or "i" not in item or "text" not in item:
+                    raise ValueError(f"Gemini retry batch {batch_idx} returned malformed item: {item!r}")
+                rid = int(item["i"])
+                if rid not in missing_ids:
+                    raise ValueError(f"Gemini retry batch {batch_idx} returned unexpected segment ID {rid}.")
+                if rid in retry_seen:
+                    raise ValueError(f"Gemini retry batch {batch_idx} returned duplicate segment ID {rid}.")
+                retry_seen.add(rid)
+                cleaned_retry = sanitize_english_text(str(item["text"]))
+                if cleaned_retry:
+                    mapping[rid] = str(item["text"]).strip()
+
+        still_missing = [idx for idx in range(len(batch)) if idx not in mapping or not mapping[idx]]
+        if still_missing:
+            raise ValueError(f"Gemini translation batch {batch_idx} missing segments after retry: {still_missing}")
 
         for idx, s in enumerate(batch):
-            t_text = mapping.get(idx, "")
-            if not t_text:
-                t_text = sanitize_english_text(s.text)
+            t_text = mapping[idx]
             translated.append(
                 TranscriptionSegment(
                     start=s.start,
@@ -474,23 +544,54 @@ def translate_and_sanitize_to_english(
             except Exception as e:
                 logger.warning("Gemini subtitle translation failed (%s), falling back to offline translator", e)
 
-    # 2. Check cached Whisper translation ONLY (never block Stage 2 with a fresh 30-min CPU re-transcribe)
+    # 2. Reliable Whisper speech-to-English translation fallback (uses cached result or pooled model)
     if audio_path and Path(audio_path).exists():
         try:
             from database.db import get_cached_transcription
             from utils.file_helpers import compute_file_hash
+            from utils.config import get_config
+            from services.transcriber import (
+                TRANSCRIPTION_PIPELINE_VERSION,
+                TranscriptionService,
+                _segments_from_json,
+            )
+
+            cfg = get_config()
             file_hash = compute_file_hash(Path(audio_path))
-            cached_tl = get_cached_transcription(file_hash, task="translate")
-            if cached_tl and cached_tl.get("segments_json"):
-                from services.transcriber import _parse_segments_json
-                cached_segs = _parse_segments_json(cached_tl["segments_json"])
+            cached_tl = get_cached_transcription(
+                file_hash,
+                task="translate",
+                model_used=cfg.whisper_model_size,
+                pipeline_version=TRANSCRIPTION_PIPELINE_VERSION,
+            )
+            if cached_tl and cached_tl["segments_json"]:
+                cached_segs = _segments_from_json(cached_tl["segments_json"])
                 if cached_segs:
                     return _sanitize_segment_list(cached_segs)
-        except Exception as we:
-            logger.debug("Cached Whisper translation lookup skipped: %s", we)
 
-    # 3. Deterministic offline translation dictionary & sanitization fallback
+            if progress_cb:
+                try:
+                    progress_cb("Falling back to offline Whisper English translation...")
+                except Exception:
+                    pass
+            ts = TranscriptionService()
+            whisper_res = ts.transcribe(
+                Path(audio_path),
+                language=source_language,
+                task="translate",
+                word_timestamps=True,
+                chunk_subtitles=True,
+                max_words_per_chunk=6,
+                use_cache=True,
+            )
+            if whisper_res and whisper_res.segments:
+                return _sanitize_segment_list(whisper_res.segments)
+        except Exception as we:
+            logger.warning("Whisper translation fallback failed: %s", we)
+
+    # 3. Deterministic offline translation dictionary & sanitization fallback (when no audio_path)
     fallback_segments = []
+    untranslated_count = 0
     for s in segments:
         eng_words = []
         for word in s.text.split():
@@ -506,7 +607,8 @@ def translate_and_sanitize_to_english(
 
         translated_text = " ".join(eng_words).strip()
         if not translated_text:
-            translated_text = f"Scene event at {s.start:.1f}s"
+            untranslated_count += 1
+            continue
 
         fallback_segments.append(
             TranscriptionSegment(
@@ -517,6 +619,12 @@ def translate_and_sanitize_to_english(
                 avg_logprob=s.avg_logprob,
                 no_speech_prob=s.no_speech_prob,
             )
+        )
+
+    if untranslated_count > 0:
+        logger.warning(
+            "Offline translation fallback flagged %d/%d untranslatable non-Latin segment(s) for review (omitted instead of inventing text).",
+            untranslated_count, len(segments),
         )
 
     return _sanitize_segment_list(fallback_segments)
@@ -697,7 +805,7 @@ class SubtitleEngine:
 
         lines: list[str] = []
         for idx, seg in enumerate(segments, start=1):
-            text = self._wrap_text(seg.text.strip())
+            text = self._wrap_text(seg.text.strip()).replace("\\N", "\n")
             lines.append(str(idx))
             lines.append(f"{_to_srt_time(seg.start)} --> {_to_srt_time(seg.end)}")
             lines.append(text)

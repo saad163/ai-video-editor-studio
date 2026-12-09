@@ -682,38 +682,17 @@ _NVENC_LOCK = threading.Lock()
 
 
 def _nvenc_available() -> bool:
-    """Check (once) whether h264_nvenc is available and physically functional on this hardware."""
+    """Check (once) via centralized hardware manager whether h264_nvenc is functional."""
     global _NVENC_AVAILABLE
     with _NVENC_LOCK:
         if _NVENC_AVAILABLE is not None:
             return _NVENC_AVAILABLE
-
-        try:
-            # Check encoder list first
-            result = subprocess.run(
-                [_ff(), "-encoders", "-v", "quiet"],
-                capture_output=True, text=True, check=False,
-                creationflags=_NO_WINDOW,
-            )
-            if "h264_nvenc" not in result.stdout:
-                _NVENC_AVAILABLE = False
-            else:
-                # Active hardware probe: verify that NVIDIA driver & GPU actually accept NVENC
-                test_cmd = [
-                    _ff(), "-v", "quiet",
-                    "-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.04",
-                    "-c:v", "h264_nvenc",
-                    "-f", "null", "-",
-                ]
-                probe = subprocess.run(
-                    test_cmd, capture_output=True, check=False,
-                    creationflags=_NO_WINDOW,
-                )
-                _NVENC_AVAILABLE = (probe.returncode == 0)
-        except Exception:
-            _NVENC_AVAILABLE = False
-
-        logger.info("h264_nvenc hardware functional: %s", _NVENC_AVAILABLE)
+        from utils.hardware import detect_hardware
+        hw = detect_hardware(
+            ffmpeg_bin=_ff(),
+            compute_device_pref=get_config().compute_device,
+        )
+        _NVENC_AVAILABLE = hw.nvenc_functional
         return _NVENC_AVAILABLE
 
 

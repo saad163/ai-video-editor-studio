@@ -13,6 +13,7 @@ Executes the full automated pipeline without blocking the PySide6 UI thread:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Optional, Sequence
@@ -143,22 +144,36 @@ class VideoRenderWorker(QThread):
         self._is_cancelled = False
 
     def _emit_audio_progress(self, val: int) -> None:
-        self.progress_transcription.emit(val)
-        self.audio_progress.emit(val)
+        clamped = max(0, min(100, int(val)))
+        for sig in (getattr(self, "progress_transcription", None), getattr(self, "audio_progress", None)):
+            if sig is not None:
+                sig.emit(clamped)
 
     def _emit_render_progress(self, val: int) -> None:
-        self.progress_render.emit(val)
-        self.render_progress.emit(val)
+        clamped = max(0, min(100, int(val)))
+        for sig in (getattr(self, "progress_render", None), getattr(self, "render_progress", None)):
+            if sig is not None:
+                sig.emit(clamped)
+
+    def _emit_video_progress(self, val: int) -> None:
+        """Alias for _emit_render_progress so Stage 2/video progress calls never raise AttributeError."""
+        self._emit_render_progress(val)
 
     def _emit_success(self, path: str) -> None:
-        self.finished.emit(path, True)
-        self.finished_success.emit(path)
-        self.render_finished.emit(path)
+        if getattr(self, "finished", None) is not None:
+            self.finished.emit(path, True)
+        if getattr(self, "finished_success", None) is not None:
+            self.finished_success.emit(path)
+        if getattr(self, "render_finished", None) is not None:
+            self.render_finished.emit(path)
 
     def _emit_error(self, err_msg: str) -> None:
-        self.finished.emit(err_msg, False)
-        self.error_occurred.emit(err_msg)
-        self.render_failed.emit(err_msg)
+        if getattr(self, "finished", None) is not None:
+            self.finished.emit(err_msg, False)
+        if getattr(self, "error_occurred", None) is not None:
+            self.error_occurred.emit(err_msg)
+        if getattr(self, "render_failed", None) is not None:
+            self.render_failed.emit(err_msg)
 
     def stop(self) -> None:
         """Request cancellation."""
@@ -296,25 +311,47 @@ class VideoRenderWorker(QThread):
                 self._emit_error("Render cancelled by user.")
                 return
 
+            _last_audio_status_pct = {"val": -1}
+
             def _audio_cb(pct: float) -> None:
-                self._emit_audio_progress(int(pct * 100))
+                pct_int = max(0, min(100, int(pct * 100)))
+                self._emit_audio_progress(pct_int)
+                if pct_int >= _last_audio_status_pct["val"] + 5 or pct_int == 100:
+                    _last_audio_status_pct["val"] = pct_int
+                    self.status_message.emit(f"Transcribing voiceover... {pct_int}%")
 
             transcriber = TranscriptionService()
             self._emit_audio_progress(25)
-            lang_l = str(self.language or "en").lower()
-            whisper_lang = "ur" if ("ur" in lang_l or "اردو" in str(self.language)) else (lang_l[:2] if len(lang_l) >= 2 else "en")
-            self.status_message.emit(f"Transcribing audio into timestamped segments ({whisper_lang})...")
+            lang_l = str(self.language or "en").strip().lower()
+            if lang_l in ("", "auto", "detect"):
+                whisper_lang = None
+            elif "ur" in lang_l or "اردو" in str(self.language):
+                whisper_lang = "ur"
+            elif lang_l.startswith("en"):
+                whisper_lang = "en"
+            else:
+                whisper_lang = lang_l[:2]
 
+            # For non-English narration, use Whisper's native acoustic speech-to-English translation
+            # directly so we never force English/mixed speech into phonetic Urdu script + Gemini hallucination.
+            whisper_task = "translate" if (whisper_lang is not None and whisper_lang != "en") else "transcribe"
+            self.status_message.emit(f"Transcribing audio into timestamped segments ({whisper_lang or 'auto'}, {whisper_task})...")
+
+            t_stage1 = time.perf_counter()
             result: TranscriptionResult = transcriber.transcribe(
                 self.audio_path,
                 project_id=project_id,
                 language=whisper_lang,
-                task="transcribe",
+                task=whisper_task,
                 word_timestamps=True,
                 chunk_subtitles=True,
                 max_words_per_chunk=6,
                 use_cache=True,
                 progress_cb=_audio_cb,
+            )
+            logger.info(
+                "Timing [Stage 1 - Transcription]: %.2fs (segments=%d, task=%s, cache=%s)",
+                time.perf_counter() - t_stage1, result.segment_count, whisper_task, result.from_cache,
             )
 
             self._emit_audio_progress(100)
@@ -333,6 +370,7 @@ class VideoRenderWorker(QThread):
             total_audio_duration = audio_info.duration if audio_info.duration > 0 else 0.0
 
             # ── Step 2: Subtitle Engine ───────────────────────────────────────
+            t_stage2 = time.perf_counter()
             self.step_changed.emit("Generating Subtitles")
             self._emit_video_progress(2)
             self.status_message.emit("Compiling ASS subtitle styling...")
@@ -375,7 +413,10 @@ class VideoRenderWorker(QThread):
                 progress_cb=self.status_message.emit,
             )
             self._emit_video_progress(5)
-            logger.info("Stage 2: Subtitle files generated (%s, %s)", ass_path.name, srt_path.name)
+            logger.info(
+                "Timing [Stage 2 - Subtitles]: %.2fs (%s, %s)",
+                time.perf_counter() - t_stage2, ass_path.name, srt_path.name,
+            )
 
             if self._is_cancelled:
                 return
@@ -450,28 +491,25 @@ class VideoRenderWorker(QThread):
                 return
 
             # ── Step 4: Render Video Clips (Ken Burns & Subclips) ─────────────
+            t_stage4 = time.perf_counter()
             self.step_changed.emit("Rendering Video Clips")
             total_clips = len(visual_slots)
             clips_dir = cfg.temp_chunks_dir / f"project_{project_id}_clips"
             clips_dir.mkdir(parents=True, exist_ok=True)
 
-            clip_paths: list[Path] = []
-            total_video_duration = 0.0
+            clip_paths_ordered: list[Optional[Path]] = [None] * total_clips
+            total_video_duration = sum(slot.duration for slot in visual_slots)
+            completed_clips = {"count": 0}
+            prog_lock = threading.Lock()
 
-            for idx, slot in enumerate(visual_slots):
+            def _render_single_slot(idx: int, slot) -> Path:
                 if self._is_cancelled:
-                    return
-
+                    return clips_dir / f"clip_{idx:03d}.mp4"
                 clip_file = clips_dir / f"clip_{idx:03d}.mp4"
                 desc = slot.preset.name if slot.media_type == "image" else f"Subclip {slot.subclip_start:.1f}s"
                 self.status_message.emit(
                     f"Rendering clip {idx+1}/{total_clips} [{slot.media_type.upper()}]: {desc} ({slot.duration:.1f}s)..."
                 )
-
-                def _clip_prog(pct: float, current_idx=idx):
-                    global_pct = int(((current_idx + pct) / (total_clips + 1)) * 90)
-                    self._emit_render_progress(global_pct)
-
                 if slot.media_type == "image":
                     build_ken_burns_clip(
                         image_path=slot.source_path,
@@ -479,7 +517,6 @@ class VideoRenderWorker(QThread):
                         output_path=clip_file,
                         preset=slot.preset,
                         resolution=self.resolution,
-                        progress_cb=_clip_prog,
                     )
                 else:
                     extract_subclip(
@@ -490,11 +527,28 @@ class VideoRenderWorker(QThread):
                         resolution=self.resolution,
                         target_duration=slot.duration,
                         keep_audio=False,
-                        progress_cb=_clip_prog,
                     )
+                with prog_lock:
+                    completed_clips["count"] += 1
+                    global_pct = 5 + int((completed_clips["count"] / max(total_clips, 1)) * 85)
+                    self._emit_render_progress(global_pct)
+                return clip_file
 
-                clip_paths.append(clip_file)
-                total_video_duration += slot.duration
+            import concurrent.futures
+            from utils.hardware import detect_hardware
+            hw = detect_hardware()
+            max_workers = min(hw.recommended_ffmpeg_workers, max(1, total_clips))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {pool.submit(_render_single_slot, idx, slot): idx for idx, slot in enumerate(visual_slots)}
+                for fut in concurrent.futures.as_completed(futures):
+                    idx = futures[fut]
+                    clip_paths_ordered[idx] = fut.result()
+
+            clip_paths: list[Path] = [p for p in clip_paths_ordered if p is not None]
+            logger.info(
+                "Timing [Stage 4 - Clip Rendering]: %.2fs (%d clips, workers=%d)",
+                time.perf_counter() - t_stage4, len(clip_paths), max_workers,
+            )
 
             if self._is_cancelled:
                 update_project_status(project_id, "cancelled")
@@ -537,6 +591,7 @@ class VideoRenderWorker(QThread):
                 except Exception as sfx_err:
                     logger.warning("Could not apply transition SFX: %s; proceeding with clean audio.", sfx_err)
 
+            t_stage5 = time.perf_counter()
             concatenate_clips(
                 clip_paths=clip_paths,
                 audio_path=effective_audio,
@@ -545,6 +600,10 @@ class VideoRenderWorker(QThread):
                 progress_cb=_final_prog,
                 total_duration=final_total_dur,
                 resolution=self.resolution,
+            )
+            logger.info(
+                "Timing [Stage 5 - Final FFmpeg Export]: %.2fs → %s",
+                time.perf_counter() - t_stage5, self.output_path.name,
             )
 
             # Clean up temporary sfx audio files and intermediate clip chunks

@@ -403,6 +403,11 @@ def generate_content_with_fallback(
 
         except Exception as exc:
             err_str = str(exc)
+            # Fail fast on 403 / invalid API key / permission denied (retrying other models won't help)
+            if "403" in err_str or "api key not valid" in err_str.lower() or "permissiondenied" in err_str.lower():
+                logger.warning("Gemini API authorization/network blocked (403/invalid key): %s. Failing fast.", exc)
+                raise RuntimeError(f"Gemini API authorization/network error: {exc}") from exc
+
             # Catch 404 / not found / not supported for generateContent / invalid model
             is_model_unavailable = (
                 "404" in err_str

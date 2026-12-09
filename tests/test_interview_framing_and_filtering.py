@@ -158,8 +158,8 @@ def test_interview_scanner_strict_vs_all_modes():
     call_count = [0]
     def _read_frame():
         call_count[0] += 1
-        # Calls 1..5 for seg1 (5 sampled frames), Calls 6..10 for seg2
-        if call_count[0] <= 5:
+        # Calls 1..7 for seg1 (7 sampled frames), Calls 8..14 for seg2
+        if call_count[0] <= 7:
             return True, interview_2p
         return True, scenery_frame
 
@@ -277,8 +277,8 @@ def test_alternating_two_person_conversational_shots_and_solo_rejection():
     seg_conv = InterviewSegment(1, 0.0, 20.0, 20.0, "00:00", "00:20", "Host & Guest Q&A")
     seg_solo = InterviewSegment(2, 20.0, 35.0, 15.0, "00:20", "00:35", "Solo B-roll Cut")
 
-    # First 5 frames alternate left/right; next 5 frames are static solo_center
-    sequence = [left_speaker, right_speaker, left_speaker, right_speaker, left_speaker] + [solo_center] * 5
+    # First 7 frames alternate left/right; next 7 frames are static solo_center
+    sequence = [left_speaker, right_speaker, left_speaker, right_speaker, left_speaker, right_speaker, left_speaker] + [solo_center] * 7
     idx = [0]
 
     def fake_extract(_path, _ts):

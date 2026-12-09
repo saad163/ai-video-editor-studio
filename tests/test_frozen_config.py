@@ -99,3 +99,73 @@ def test_flushing_file_handler_writes_immediately(tmp_path):
         test_logger.removeHandler(handler)
         handler.close()
 
+
+def test_video_render_worker_emit_video_progress(tmp_path):
+    from ui.workers.video_worker import VideoRenderWorker
+
+    worker = VideoRenderWorker(
+        audio_path=tmp_path / "a.mp3",
+        images_dir=tmp_path,
+        videos_path=tmp_path,
+        output_path=tmp_path / "out.mp4",
+    )
+    received = []
+    worker.render_progress.connect(received.append)
+    worker._emit_video_progress(2)
+    worker._emit_video_progress(150)
+    assert received == [2, 100]
+
+
+def test_subtitle_sanitize_preserves_short_cue_timestamps():
+    from services.subtitle_engine import _sanitize_segment_list
+    from services.transcriber import TranscriptionSegment
+
+    segs = [
+        TranscriptionSegment(start=1.0, end=1.08, text="Hello"),
+        TranscriptionSegment(start=1.10, end=1.40, text="world"),
+    ]
+    cleaned = _sanitize_segment_list(segs)
+    assert len(cleaned) == 2
+    assert cleaned[0].start == 1.0
+    assert cleaned[0].end == 1.08
+    assert cleaned[1].start == 1.10
+
+
+def test_db_transcription_cache_checks_model_and_pipeline_version(tmp_path, monkeypatch):
+    import database.db as db_mod
+    monkeypatch.setattr(db_mod, "_get_db_path", lambda: tmp_path / "cache_test.db")
+    db_mod.init_db()
+    pid = db_mod.create_project("cache_test", "template_1")
+
+    db_mod.insert_transcription(
+        pid, "hash_xyz", "hello world", "[]",
+        language="en", model_used="small", task="transcribe", pipeline_version="v1",
+    )
+    assert db_mod.get_cached_transcription("hash_xyz", task="transcribe", model_used="medium", pipeline_version="v2") is None
+    assert db_mod.get_cached_transcription("hash_xyz", task="transcribe", model_used="small", pipeline_version="v1") is not None
+
+
+def test_gemini_translation_rejects_duplicate_ids_and_retries_missing(monkeypatch):
+    from types import SimpleNamespace
+    from services.subtitle_engine import _translate_segments_with_gemini
+    from services.transcriber import TranscriptionSegment
+
+    segs = [
+        TranscriptionSegment(start=0.0, end=1.0, text="پہلا جملہ"),
+        TranscriptionSegment(start=1.0, end=2.0, text="دوسرا جملہ"),
+    ]
+    calls = {"n": 0}
+
+    def fake_gen(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Missing index 1 -> triggers bounded 1-time retry for index 1 only
+            return SimpleNamespace(text='[{"i": 0, "start": 0.0, "end": 1.0, "text": "First sentence"}]'), "gemini-3-flash-preview"
+        return SimpleNamespace(text='[{"i": 1, "text": "Second sentence"}]'), "gemini-3-flash-preview"
+
+    monkeypatch.setattr("services.gemini_resolver.generate_content_with_fallback", fake_gen)
+    out = _translate_segments_with_gemini(segs, api_key="AIzaDummyKey1234567890", source_language="ur")
+    assert calls["n"] == 2
+    assert [s.text for s in out] == ["First sentence", "Second sentence"]
+    assert out[0].start == 0.0 and out[1].end == 2.0
+

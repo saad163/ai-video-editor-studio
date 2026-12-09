@@ -258,6 +258,7 @@ def init_db() -> None:
             for tbl, col, col_def in [
                 ("interview_candidates_cache", "filter_version", "TEXT NOT NULL DEFAULT 'v1'"),
                 ("transcriptions", "task", "TEXT NOT NULL DEFAULT 'transcribe'"),
+                ("transcriptions", "pipeline_version", "TEXT NOT NULL DEFAULT 'v1'"),
             ]:
                 try:
                     cursor = conn.execute(f"PRAGMA table_info({tbl})")
@@ -366,6 +367,7 @@ def insert_transcription(
     language: str | None = None,
     model_used: str | None = None,
     task: str = "transcribe",
+    pipeline_version: str = "v2",
 ) -> int:
     """Store a Whisper transcription result and return its id."""
     if project_id is None:
@@ -373,9 +375,9 @@ def insert_transcription(
     with get_connection() as conn:
         cur = conn.execute(
             """INSERT INTO transcriptions
-               (project_id, audio_hash, full_text, segments_json, language, model_used, task)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (project_id, audio_hash, full_text, segments_json, language, model_used, task),
+               (project_id, audio_hash, full_text, segments_json, language, model_used, task, pipeline_version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (project_id, audio_hash, full_text, segments_json, language, model_used, task, pipeline_version),
         )
         conn.commit()
         return cur.lastrowid  # type: ignore[return-value]
@@ -385,10 +387,12 @@ def get_cached_transcription(
     audio_hash: str,
     task: str | None = None,
     model_used: str | None = None,
+    language: str | None = None,
+    pipeline_version: str | None = None,
 ) -> sqlite3.Row | None:
     """
-    Look up a previously stored transcription by audio file hash (and optionally task/model).
-    Uses deterministic ordering by id DESC.
+    Look up a previously stored transcription by audio file hash and matching cache key parameters
+    (task, model_used, language, pipeline_version). Uses deterministic ordering by id DESC.
     """
     query = "SELECT * FROM transcriptions WHERE audio_hash = ?"
     params: list[object] = [audio_hash]
@@ -398,6 +402,12 @@ def get_cached_transcription(
     if model_used is not None:
         query += " AND model_used = ?"
         params.append(model_used)
+    if language is not None:
+        query += " AND language = ?"
+        params.append(language)
+    if pipeline_version is not None:
+        query += " AND pipeline_version = ?"
+        params.append(pipeline_version)
     query += " ORDER BY id DESC LIMIT 1"
 
     with get_connection() as conn:

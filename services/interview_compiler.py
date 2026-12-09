@@ -180,11 +180,23 @@ class InterviewCompiler:
         def _whisp_cb(pct: float) -> None:
             self._audio_progress(30 + int(pct * 60))
 
+        lang_l = str(self.cfg.language or "en").strip().lower()
+        if lang_l in ("", "auto", "detect"):
+            whisper_lang = None
+        elif "ur" in lang_l or "اردو" in str(self.cfg.language):
+            whisper_lang = "ur"
+        elif lang_l.startswith("en"):
+            whisper_lang = "en"
+        else:
+            whisper_lang = lang_l[:2]
+
+        whisper_task = "translate" if (whisper_lang is not None and whisper_lang != "en") else "transcribe"
+
         transcription_res: TranscriptionResult = transcriber.transcribe(
             self.cfg.audio_path,
             project_id=project_id,
-            language=self.cfg.language,
-            task="transcribe",
+            language=whisper_lang,
+            task=whisper_task,
             word_timestamps=True,
             chunk_subtitles=True,
             progress_cb=_whisp_cb,

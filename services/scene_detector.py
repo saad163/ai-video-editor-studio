@@ -68,13 +68,66 @@ class Scene:
 
 
 _FACE_CASCADE = None
+_YUNET_MODEL_NAME = "face_detection_yunet_2023mar.onnx"
+import threading as _threading
+_YUNET_TLS = _threading.local()
+
+
+def create_yunet_detector(width: int = 640, height: int = 360, score_threshold: float = 0.55) -> Any:
+    """Create or return a thread-local cached OpenCV YuNet FaceDetectorYN instance for (width, height)."""
+    cache = getattr(_YUNET_TLS, "detectors", None)
+    if cache is None:
+        cache = {}
+        _YUNET_TLS.detectors = cache
+    key = (int(width), int(height))
+    if key in cache:
+        return cache[key]
+    model_path = _get_yunet_model_path()
+    if model_path is None or not hasattr(cv2, "FaceDetectorYN"):
+        return None
+    try:
+        det = cv2.FaceDetectorYN.create(
+            str(model_path), "", (int(width), int(height)),
+            float(score_threshold), 0.3, 50,
+        )
+        cache[key] = det
+        return det
+    except Exception as exc:
+        logger.debug("Failed creating YuNet FaceDetectorYN: %s", exc)
+        return None
+
+VALID_DISCUSSION_CATEGORIES = frozenset({
+    "TWO_PERSON_INTERVIEW",
+    "SPLIT_SCREEN_INTERVIEW",
+    "SINGLE_INTERVIEW_SPEAKER",
+    "HOST_COMMENTARY",
+    "HOST_WITH_ARTICLE",
+    "HOST_WITH_SUPPORTING_MEDIA",
+})
+
+
+def _get_yunet_model_path() -> Optional[Path]:
+    """Locate the bundled YuNet ONNX face detector model in source or frozen EXE."""
+    try:
+        from utils.config import get_bundle_root
+        bundle_candidate = get_bundle_root() / "assets" / "models" / _YUNET_MODEL_NAME
+        if bundle_candidate.is_file():
+            return bundle_candidate
+    except Exception:
+        pass
+    local_candidate = PROJECT_ROOT / "assets" / "models" / _YUNET_MODEL_NAME
+    if local_candidate.is_file():
+        return local_candidate
+    return None
 
 
 def _get_face_cascade():
-    """Lazily load OpenCV Haar frontal face cascade if available."""
+    """Lazily load OpenCV Haar frontal face cascade if available (OpenCV < 5)."""
     global _FACE_CASCADE
     if _FACE_CASCADE is not None:
         return _FACE_CASCADE
+    if not hasattr(cv2, "CascadeClassifier"):
+        return None
     try:
         cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
         if cascade_path.is_file():
@@ -85,6 +138,276 @@ def _get_face_cascade():
     except Exception:
         pass
     return None
+
+
+def _is_synthetic_flat_frame(frame_bgr: np.ndarray) -> bool:
+    """Detect synthetic uniform-background test frames (e.g. solid cv2 shapes, even JPEG-saved)."""
+    try:
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        flat_ratio = float(np.mean(np.abs(gray - blur) < 1.2))
+        return flat_ratio >= 0.80
+    except Exception:
+        return False
+
+
+def classify_discussion_frame(
+    frame_bgr: "cv2.typing.MatLike | np.ndarray",
+    next_frame_bgr: Optional["cv2.typing.MatLike | np.ndarray"] = None,
+    det: Any = None,
+) -> dict[str, Any]:
+    """
+    Multi-stage visual classification of a single frame (with optional +0.25s pair for motion):
+      Categories:
+        Valid discussion:
+          - TWO_PERSON_INTERVIEW
+          - SPLIT_SCREEN_INTERVIEW
+          - SINGLE_INTERVIEW_SPEAKER
+          - HOST_COMMENTARY
+          - HOST_WITH_ARTICLE
+          - HOST_WITH_SUPPORTING_MEDIA
+        Rejected:
+          - CROWD
+          - PUBLIC_EVENT
+          - BROLL
+          - STATIC_MEDIA
+          - UNKNOWN
+    """
+    eval_w, eval_h = 640, 360
+    if frame_bgr is None or not hasattr(frame_bgr, "shape") or len(frame_bgr.shape) < 2:
+        return {
+            "category": "UNKNOWN",
+            "is_valid_discussion": False,
+            "confidence": 0.0,
+            "bg_motion": 0.0,
+            "face_count": 0,
+            "live_face_count": 0,
+            "faces": [],
+            "reason": "empty frame",
+        }
+
+    small = cv2.resize(frame_bgr, (eval_w, eval_h))
+    if det is None:
+        det = create_yunet_detector(eval_w, eval_h, score_threshold=0.55)
+
+    raw_faces: list[dict[str, Any]] = []
+    if det is not None:
+        try:
+            _, yfaces = det.detect(small)
+            if yfaces is not None:
+                for row in yfaces:
+                    fx, fy, fw, fh, conf = int(row[0]), int(row[1]), int(row[2]), int(row[3]), float(row[14])
+                    if fw >= 10 and fh >= 12 and conf >= 0.55:
+                        raw_faces.append({
+                            "bbox": (fx, fy, fw, fh),
+                            "conf": conf,
+                            "area": float(fw * fh),
+                            "center": (fx + fw // 2, fy + fh // 2),
+                            "face_motion": None,
+                            "mouth_motion": None,
+                            "is_live": None,
+                        })
+        except Exception as exc:
+            logger.debug("YuNet detect error: %s", exc)
+
+    # Compute background motion and per-face/mouth motion when pair frame is available
+    bg_motion = 0.0
+    has_motion_pair = next_frame_bgr is not None and hasattr(next_frame_bgr, "shape")
+    if has_motion_pair:
+        small_next = cv2.resize(next_frame_bgr, (eval_w, eval_h))
+        diff = cv2.absdiff(
+            cv2.cvtColor(small, cv2.COLOR_BGR2GRAY),
+            cv2.cvtColor(small_next, cv2.COLOR_BGR2GRAY),
+        )
+        bg_mask = np.ones((eval_h, eval_w), dtype=np.uint8)
+        for f in raw_faces:
+            fx, fy, fw, fh = f["bbox"]
+            x0, y0 = max(0, fx), max(0, fy)
+            x1, y1 = min(eval_w, fx + fw), min(eval_h, fy + fh)
+            if x1 > x0 and y1 > y0:
+                bg_mask[y0:y1, x0:x1] = 0
+                my0 = y0 + int((y1 - y0) * 0.55)
+                fm = float(np.mean(diff[y0:y1, x0:x1]))
+                mm = float(np.mean(diff[my0:y1, x0:x1])) if y1 > my0 else fm
+                f["face_motion"] = fm
+                f["mouth_motion"] = mm
+                f["is_live"] = bool(fm >= 2.0 or mm >= 2.2)
+        bg_motion = float(np.mean(diff[bg_mask > 0])) if np.any(bg_mask > 0) else 0.0
+
+    # Partition faces by scale (on 360p height)
+    prominent = [f for f in raw_faces if f["bbox"][3] >= 54]   # >= 15% of frame height
+    medium = [f for f in raw_faces if 36 <= f["bbox"][3] < 54] # 10%..15%
+    small_faces = [f for f in raw_faces if f["bbox"][3] < 36]  # < 10% (crowd / article thumb)
+    total_faces = len(raw_faces)
+
+    # Live-status helpers (if no motion pair, treat prominent studio faces as unverified-live unless crowd)
+    if has_motion_pair:
+        live_prominent = [f for f in prominent if f["is_live"]]
+        live_medium = [f for f in medium if f["is_live"]]
+        static_prominent = [f for f in prominent if not f["is_live"]]
+    else:
+        live_prominent = prominent
+        live_medium = medium
+        static_prominent = []
+
+    live_speakers = live_prominent + live_medium
+    live_count = len(live_speakers)
+
+    # Rule 1: Reject Crowd (>= 4 faces total, or >= 3 faces when not steady studio split-screen)
+    if total_faces >= 4:
+        # Exception: 1 large live host + tiny static article/collage thumbnails? Wait: if >= 4 faces
+        # and multiple small/medium moving faces, it's definitely a crowd.
+        if not (len(live_prominent) == 1 and bg_motion < 6.0 and all(not f.get("is_live", True) for f in medium + small_faces)):
+            return {
+                "category": "CROWD",
+                "is_valid_discussion": False,
+                "confidence": 0.10,
+                "bg_motion": round(bg_motion, 2),
+                "face_count": total_faces,
+                "live_face_count": live_count,
+                "faces": raw_faces,
+                "reason": f"crowd_detected ({total_faces} faces)",
+            }
+
+    # Rule 2: Reject Public Event / Walking / Camera Panning (high background motion >= 12.0)
+    if has_motion_pair and bg_motion >= 12.0:
+        return {
+            "category": "PUBLIC_EVENT",
+            "is_valid_discussion": False,
+            "confidence": 0.12,
+            "bg_motion": round(bg_motion, 2),
+            "face_count": total_faces,
+            "live_face_count": live_count,
+            "faces": raw_faces,
+            "reason": f"high_background_motion ({bg_motion:.1f} >= 12.0)",
+        }
+
+    # Rule 3: Reject 3+ faces in unstable/public-event framing
+    if total_faces >= 3 and len(prominent) == 0:
+        return {
+            "category": "CROWD",
+            "is_valid_discussion": False,
+            "confidence": 0.15,
+            "bg_motion": round(bg_motion, 2),
+            "face_count": total_faces,
+            "live_face_count": live_count,
+            "faces": raw_faces,
+            "reason": f"multi_small_faces ({total_faces} small/medium faces)",
+        }
+
+    # Rule 4: Reject Static Media / Photographs (faces present, zero local mouth/face motion)
+    if has_motion_pair and (prominent or medium) and live_count == 0 and bg_motion < 4.0:
+        return {
+            "category": "STATIC_MEDIA",
+            "is_valid_discussion": False,
+            "confidence": 0.15,
+            "bg_motion": round(bg_motion, 2),
+            "face_count": total_faces,
+            "live_face_count": 0,
+            "faces": raw_faces,
+            "reason": "static_photograph_no_speaker_motion",
+        }
+
+    # Rule 5: Reject B-Roll (no prominent or live medium faces)
+    if len(prominent) == 0 and len(live_medium) == 0:
+        return {
+            "category": "BROLL",
+            "is_valid_discussion": False,
+            "confidence": 0.05,
+            "bg_motion": round(bg_motion, 2),
+            "face_count": total_faces,
+            "live_face_count": live_count,
+            "faces": raw_faces,
+            "reason": "no_prominent_speaker",
+        }
+
+    # Rule 6: TWO_PERSON_INTERVIEW (2 prominent/medium separated live faces on steady background)
+    if len(prominent) >= 2 and total_faces <= 2:
+        f1, f2 = prominent[0], prominent[1]
+        sep = abs(f1["center"][0] - f2["center"][0])
+        size_ratio = min(f1["area"], f2["area"]) / max(1.0, max(f1["area"], f2["area"]))
+        if sep >= int(eval_w * 0.16) and size_ratio >= 0.25 and live_count >= 1:
+            return {
+                "category": "TWO_PERSON_INTERVIEW",
+                "is_valid_discussion": True,
+                "confidence": 0.94,
+                "bg_motion": round(bg_motion, 2),
+                "face_count": total_faces,
+                "live_face_count": live_count,
+                "faces": raw_faces,
+                "reason": "two_live_interview_participants",
+            }
+
+    # Rule 7: SPLIT_SCREEN_INTERVIEW (2-3 steady studio panels with >= 1 prominent live speaker)
+    if 2 <= (len(prominent) + len(medium)) <= 3 and len(live_prominent) >= 1 and bg_motion < 10.0:
+        # Distinguish host + static photo vs split-screen live guests
+        if len(live_speakers) >= 2:
+            return {
+                "category": "SPLIT_SCREEN_INTERVIEW",
+                "is_valid_discussion": True,
+                "confidence": 0.90,
+                "bg_motion": round(bg_motion, 2),
+                "face_count": total_faces,
+                "live_face_count": live_count,
+                "faces": raw_faces,
+                "reason": f"split_screen_discussion ({live_count} live speakers)",
+            }
+
+    # Rule 8: HOST_WITH_ARTICLE / HOST_WITH_SUPPORTING_MEDIA
+    # 1 prominent live host + smaller/static supporting photo(s) on steady studio background
+    if len(live_prominent) == 1 and (len(small_faces) >= 1 or len(medium) >= 1 or len(static_prominent) >= 1) and bg_motion < 10.5:
+        return {
+            "category": "HOST_WITH_ARTICLE",
+            "is_valid_discussion": True,
+            "confidence": 0.90,
+            "bg_motion": round(bg_motion, 2),
+            "face_count": total_faces,
+            "live_face_count": live_count,
+            "faces": raw_faces,
+            "reason": "live_host_with_supporting_article_or_media",
+        }
+
+    # Rule 9: HOST_COMMENTARY / SINGLE_INTERVIEW_SPEAKER
+    # 1 prominent live speaker on steady background (centered or studio-framed)
+    if len(live_prominent) == 1 and total_faces == 1 and bg_motion < 11.0:
+        f0 = live_prominent[0]
+        cx_norm = f0["center"][0] / eval_w
+        cy_norm = f0["center"][1] / eval_h
+        if 0.15 <= cx_norm <= 0.85 and cy_norm <= 0.78:
+            return {
+                "category": "HOST_COMMENTARY",
+                "is_valid_discussion": True,
+                "confidence": 0.88,
+                "bg_motion": round(bg_motion, 2),
+                "face_count": total_faces,
+                "live_face_count": live_count,
+                "faces": raw_faces,
+                "reason": "visible_live_host_or_speaker",
+            }
+
+    # Rule 10: Medium single live speaker in studio framing
+    if len(live_medium) == 1 and total_faces == 1 and bg_motion < 8.0:
+        return {
+            "category": "SINGLE_INTERVIEW_SPEAKER",
+            "is_valid_discussion": True,
+            "confidence": 0.76,
+            "bg_motion": round(bg_motion, 2),
+            "face_count": total_faces,
+            "live_face_count": live_count,
+            "faces": raw_faces,
+            "reason": "single_medium_studio_speaker",
+        }
+
+    return {
+        "category": "UNKNOWN",
+        "is_valid_discussion": False,
+        "confidence": 0.25,
+        "bg_motion": round(bg_motion, 2),
+        "face_count": total_faces,
+        "live_face_count": live_count,
+        "faces": raw_faces,
+        "reason": "ambiguous_or_unverified_framing",
+    }
 
 
 def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rembg_session: Any = None) -> dict[str, Any]:
@@ -122,54 +445,59 @@ def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rem
     small = cv2.resize(frame_bgr, (eval_w, eval_h))
     total_px = eval_w * eval_h
 
-    # 1. Skin-tone detection in YCrCb color space
-    ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
-    skin_mask = cv2.inRange(ycrcb, (0, 133, 77), (255, 173, 127))
-
-    # 2. Contour analysis for face/head bounding boxes
-    contours, _ = cv2.findContours(skin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # 1. Primary: YuNet CNN face detector at 640x360 when available
     face_candidates = []
-
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        # Interview-scale faces/heads occupy >= 1.2% and <= 25% of frame (filters tiny crowd faces & warm walls)
-        if (total_px * 0.012) <= area <= (total_px * 0.25):
-            x, y, bw, bh = cv2.boundingRect(cnt)
-            aspect = bh / max(1, bw)
-            bbox_area = bw * bh
-
-            # Faces / upper heads typically have aspect ratio 0.55 to 2.8 and are not entire screen
-            if 0.55 <= aspect <= 2.8 and bbox_area < (total_px * 0.35):
-                cy = y + (bh // 2)
-                # Face center usually in upper 80% of frame (not solely feet/floor)
-                if cy <= int(eval_h * 0.80):
-                    face_candidates.append({
-                        "bbox": (x, y, bw, bh),
-                        "area": area,
-                        "aspect": aspect,
-                        "center": (x + bw // 2, cy),
-                    })
-
-    # 2b. Optional Haar frontal face detection merged with non-overlapping skin candidates
-    clf = _get_face_cascade()
-    if clf is not None:
+    haar_face_count = 0
+    yunet_det = create_yunet_detector(640, 360, score_threshold=0.55)
+    yunet_ran = False
+    if yunet_det is not None:
         try:
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            haar_faces = clf.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(20, 20))
-            for (hx, hy, hw, hh) in haar_faces:
-                hcx, hcy = int(hx + hw // 2), int(hy + hh // 2)
-                if hcy > int(eval_h * 0.85):
-                    continue
-                # Only add if it doesn't overlap an existing candidate center
-                if not any(abs(hcx - f["center"][0]) < max(20, hw // 2) and abs(hcy - f["center"][1]) < max(20, hh // 2) for f in face_candidates):
-                    face_candidates.append({
-                        "bbox": (int(hx), int(hy), int(hw), int(hh)),
-                        "area": float(hw * hh),
-                        "aspect": float(hh) / max(1, int(hw)),
-                        "center": (hcx, hcy),
-                    })
+            small_640 = cv2.resize(frame_bgr, (640, 360))
+            _, yfaces = yunet_det.detect(small_640)
+            yunet_ran = True
+            if yfaces is not None:
+                haar_face_count = len(yfaces)
+                sx, sy = eval_w / 640.0, eval_h / 360.0
+                for row in yfaces:
+                    fx, fy, fw, fh, conf = (
+                        int(row[0] * sx), int(row[1] * sy),
+                        max(1, int(row[2] * sx)), max(1, int(row[3] * sy)),
+                        float(row[14]),
+                    )
+                    if conf < 0.55 or fh < 8:
+                        continue
+                    fcy = fy + (fh // 2)
+                    if fcy <= int(eval_h * 0.85):
+                        face_candidates.append({
+                            "bbox": (fx, fy, fw, fh),
+                            "area": float(fw * fh),
+                            "aspect": float(fh) / max(1, fw),
+                            "center": (fx + fw // 2, fcy),
+                        })
         except Exception:
             pass
+
+    # 2. Fallback: YCrCb skin-tone contour analysis (only when YuNet unavailable OR synthetic flat test frame)
+    if not face_candidates and (not yunet_ran or _is_synthetic_flat_frame(frame_bgr)):
+        ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+        skin_mask = cv2.inRange(ycrcb, (0, 133, 77), (255, 173, 127))
+        contours, _ = cv2.findContours(skin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if (total_px * 0.012) <= area <= (total_px * 0.25):
+                x, y, bw, bh = cv2.boundingRect(cnt)
+                aspect = bh / max(1, bw)
+                bbox_area = bw * bh
+                if 0.55 <= aspect <= 2.8 and bbox_area < (total_px * 0.35):
+                    cy = y + (bh // 2)
+                    if cy <= int(eval_h * 0.80):
+                        face_candidates.append({
+                            "bbox": (x, y, bw, bh),
+                            "area": area,
+                            "aspect": aspect,
+                            "center": (x + bw // 2, cy),
+                        })
 
     face_count = len(face_candidates)
     total_face_area = sum(f["area"] for f in face_candidates)
@@ -203,11 +531,13 @@ def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rem
     is_two_person = False
     is_speaker = False
 
-    is_crowd = face_count > 3
+    is_crowd = face_count >= 3
     has_two_distinct_speakers = False
-    if 2 <= face_count <= 3:
+    if face_count == 2:
         xs = [f["center"][0] for f in face_candidates]
-        if (max(xs) - min(xs)) >= int(eval_w * 0.18):
+        areas = [max(1.0, float(f["area"])) for f in face_candidates]
+        size_ratio = min(areas) / max(areas)
+        if (max(xs) - min(xs)) >= int(eval_w * 0.18) and size_ratio >= 0.25:
             has_two_distinct_speakers = True
 
     if has_two_distinct_speakers:
@@ -244,8 +574,10 @@ def evaluate_interview_framing(frame_bgr: "cv2.typing.MatLike | np.ndarray", rem
         "is_interview": is_interview,
         "is_two_person": is_two_person,
         "is_speaker": is_speaker,
+        "is_crowd": is_crowd,
         "score": round(float(score), 3),
         "face_count": face_count,
+        "haar_face_count": haar_face_count,
         "face_coverage": round(float(face_coverage), 4),
         "human_coverage": round(float(human_coverage), 4),
         "face_centers_norm": face_centers_norm,

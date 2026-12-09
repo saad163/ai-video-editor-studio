@@ -36,6 +36,8 @@ class InterviewScanWorker(QThread):
         force_redownload: bool = False,
         filter_mode: str = "strict",
         use_cache: bool = True,
+        auth_mode: str = "none",
+        cookies_file: Optional[str] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -44,6 +46,8 @@ class InterviewScanWorker(QThread):
         self.force_redownload = force_redownload
         self.filter_mode = filter_mode
         self.use_cache = use_cache
+        self.auth_mode = (auth_mode or "none").strip().lower()
+        self.cookies_file = cookies_file
         self._is_cancelled = False
         self.scanner = InterviewScanner(api_key=api_key)
 
@@ -74,6 +78,8 @@ class InterviewScanWorker(QThread):
                 force_redownload=self.force_redownload,
                 filter_mode=self.filter_mode,
                 use_cache=self.use_cache,
+                auth_mode=self.auth_mode,
+                cookies_file=self.cookies_file,
             )
 
             if self._is_cancelled:

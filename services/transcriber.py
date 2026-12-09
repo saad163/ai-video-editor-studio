@@ -36,10 +36,15 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Optional, Callable, Any
+
+TRANSCRIPTION_PIPELINE_VERSION = "v5"
+_WHISPER_MODEL_POOL: dict[tuple[str, str, str], Any] = {}
+_WHISPER_MODEL_LOCK = threading.Lock()
 
 from utils.config import get_config
 from utils.file_helpers import compute_file_hash, is_audio_file, is_video_file
@@ -69,13 +74,20 @@ class WordTimestamp:
 
 @dataclass
 class TranscriptionSegment:
-    """One logical sentence/phrase segment from Whisper."""
+    """One logical sentence/phrase segment from Whisper with canonical provenance."""
     start: float            # seconds
     end: float              # seconds
     text: str               # clean transcript text
     words: list[WordTimestamp] = field(default_factory=list)
     avg_logprob: float = 0.0
     no_speech_prob: float = 0.0
+    segment_id: str = ""
+    source_audio_hash: str = ""
+    original_text: str = ""
+    source_language: str = ""
+    model_used: str = ""
+    task_used: str = ""
+    pipeline_version: str = TRANSCRIPTION_PIPELINE_VERSION
 
     @property
     def duration(self) -> float:
@@ -161,15 +173,22 @@ def _resolve_device_and_compute_type(compute_device: str) -> tuple[str, str]:
         logger.info("Device forced to CPU (config override).")
         return "cpu", "int8"
 
-    # Check CUDA availability
+    # Check CUDA availability via ctranslate2 first (works in frozen EXE without torch),
+    # then fall back to torch.cuda if available.
     cuda_available = False
     try:
-        import ctranslate2  # noqa: F401 — only checking availability
-        import torch
-        cuda_available = torch.cuda.is_available()
-    except ImportError:
-        logger.debug("torch/ctranslate2 not fully installed — CUDA detection skipped.")
-        cuda_available = False
+        import ctranslate2
+        if hasattr(ctranslate2, "get_cuda_device_count"):
+            cuda_available = ctranslate2.get_cuda_device_count() > 0
+    except Exception as exc:
+        logger.debug("ctranslate2 CUDA check failed: %s", exc)
+
+    if not cuda_available:
+        try:
+            import torch
+            cuda_available = bool(torch.cuda.is_available())
+        except ImportError:
+            logger.debug("torch not installed — relying on ctranslate2 CUDA detection.")
 
     if compute_device == "cuda":
         if not cuda_available:
@@ -300,32 +319,80 @@ class TranscriptionService:
     # ── Lazy model loader ──────────────────────────────────────────────────────
 
     def _load_model(self) -> None:
-        """Load the faster-whisper model the first time it is needed."""
+        """Load the faster-whisper model once per (model_size, device, compute_type) and reuse it."""
         if self._model is not None:
             return
 
         from faster_whisper import WhisperModel
+        import threading as _threading
 
         device, compute_type = _resolve_device_and_compute_type(
             self._compute_device_pref
         )
-        logger.info(
-            "Loading faster-whisper model '%s' on %s (%s) …",
-            self._model_size, device, compute_type,
-        )
-        t0 = time.perf_counter()
-        self._model = WhisperModel(
-            self._model_size,
-            device=device,
-            compute_type=compute_type,
-            # Use all available CPU threads; on GPU this is ignored
-            cpu_threads=0,
-        )
-        logger.info(
-            "Model loaded in %.2f s.", time.perf_counter() - t0
-        )
-        self._device = device
-        self._compute_type = compute_type
+        cache_key = (self._model_size, device, compute_type)
+        global _WHISPER_MODEL_POOL, _WHISPER_MODEL_LOCK
+        with _WHISPER_MODEL_LOCK:
+            if cache_key in _WHISPER_MODEL_POOL:
+                self._model = _WHISPER_MODEL_POOL[cache_key]
+                self._device = device
+                self._compute_type = compute_type
+                logger.info(
+                    "Reusing pooled faster-whisper model '%s' on %s (%s).",
+                    self._model_size, device, compute_type,
+                )
+                return
+
+            from utils.hardware import detect_hardware
+            hw = detect_hardware(compute_device_pref=self._compute_device_pref)
+            cpu_threads = hw.whisper_cpu_threads
+            logger.info(
+                "Loading faster-whisper model '%s' on %s (%s, cpu_threads=%d) …",
+                self._model_size, device, compute_type, cpu_threads,
+            )
+            t0 = time.perf_counter()
+
+            def _init_whisper(dev: str, comp: str):
+                # Prefer local_files_only=True first to reuse cached HF models offline with 0 network delay
+                try:
+                    return WhisperModel(
+                        self._model_size,
+                        device=dev,
+                        compute_type=comp,
+                        cpu_threads=cpu_threads,
+                        local_files_only=True,
+                    )
+                except Exception:
+                    return WhisperModel(
+                        self._model_size,
+                        device=dev,
+                        compute_type=comp,
+                        cpu_threads=cpu_threads,
+                        local_files_only=False,
+                    )
+
+            try:
+                model_inst = _init_whisper(device, compute_type)
+            except Exception as cuda_err:
+                if device == "cuda":
+                    logger.warning(
+                        "CUDA Whisper init failed (%s); falling back automatically to CPU (int8).",
+                        cuda_err,
+                    )
+                    device, compute_type = "cpu", "int8"
+                    cache_key = (self._model_size, device, compute_type)
+                    if cache_key in _WHISPER_MODEL_POOL:
+                        model_inst = _WHISPER_MODEL_POOL[cache_key]
+                    else:
+                        model_inst = _init_whisper(device, compute_type)
+                else:
+                    raise
+            _WHISPER_MODEL_POOL[cache_key] = model_inst
+            self._model = model_inst
+            self._device = device
+            self._compute_type = compute_type
+            logger.info(
+                "Model loaded in %.2f s.", time.perf_counter() - t0
+            )
 
     # ── Main API ───────────────────────────────────────────────────────────────
 
@@ -344,6 +411,8 @@ class TranscriptionService:
         vad_filter: bool = True,
         cleanup_temp_audio: bool = False,
         progress_cb: Optional[Callable[[float], None]] = None,
+        initial_prompt: Optional[str] = None,
+        hotwords: Optional[str] = None,
         **kwargs: Any,
     ) -> TranscriptionResult:
         """
@@ -378,14 +447,30 @@ class TranscriptionService:
         logger.info("Computing hash for %s …", audio_path.name)
         audio_hash = compute_file_hash(audio_path)
 
+        from utils.hardware import detect_hardware
+        hw_pre = detect_hardware(compute_device_pref=self._compute_device_pref)
+        effective_beam_pre = 2 if (hw_pre.whisper_device == "cpu" and beam_size >= 5) else beam_size
+        cache_pipeline_ver = (
+            f"{TRANSCRIPTION_PIPELINE_VERSION}_vad{int(vad_filter)}"
+            f"_b{effective_beam_pre}_wt{int(word_timestamps)}"
+        )
+
         if use_cache and not force_retranscribe:
-            cached_row = get_cached_transcription(audio_hash, task=task)
-            # Only use cache if the cached language matches the requested language
-            if cached_row is not None and (language is None or cached_row["language"] == language):
-                logger.info("Cache hit for '%s' (language=%s) — skipping Whisper.", audio_path.name, cached_row["language"])
+            cached_row = get_cached_transcription(
+                audio_hash,
+                task=task,
+                model_used=self._model_size,
+                language=language,
+                pipeline_version=cache_pipeline_ver,
+            )
+            if cached_row is not None:
+                raw_segs = _segments_from_json(cached_row["segments_json"])
+                logger.info(
+                    "Cache hit for '%s' (model=%s, lang=%s, task=%s) — skipping Whisper.",
+                    audio_path.name, self._model_size, cached_row["language"], task,
+                )
                 if progress_cb:
                     progress_cb(1.0)
-                raw_segs = _segments_from_json(cached_row["segments_json"])
                 segments = chunk_segments(raw_segs, max_words=max_words_per_chunk) if chunk_subtitles else raw_segs
                 if cleanup_temp_audio and audio_path.exists():
                     try:
@@ -427,31 +512,104 @@ class TranscriptionService:
                 progress_cb(0.1)
             self._load_model()
 
+            # Acoustic language guard: never force non-English transliteration on spoken English audio
+            if language and language.lower() not in ("en", "english") and type(self._model).__name__ == "WhisperModel":
+                try:
+                    from faster_whisper.audio import decode_audio
+                    audio_arr = decode_audio(str(target_to_transcribe), sampling_rate=16000)
+                    sample_30s = audio_arr[: 16000 * 30]
+                    if len(sample_30s) >= 16000:
+                        det_lang, det_prob, _ = self._model.detect_language(sample_30s)
+                        if det_lang == "en" and det_prob >= 0.75:
+                            logger.warning(
+                                "Audio '%s' is acoustically English (prob=%.2f) despite requested language='%s'; "
+                                "switching to verbatim English transcription (language='en', task='transcribe').",
+                                target_to_transcribe.name, det_prob, language,
+                            )
+                            language = "en"
+                            task = "transcribe"
+                except Exception as lang_guard_err:
+                    logger.debug("Acoustic language guard skipped: %s", lang_guard_err)
+
+            # On CPU without CUDA, beam_size=5 is 3-4x slower; cap default beam_size=2 for fast CPU inference
+            device_used = getattr(self, "_device", "cpu")
+            effective_beam_size = beam_size
+            if device_used == "cpu" and beam_size >= 5:
+                effective_beam_size = 2
+
             # ── Run transcription ──────────────────────────────────────────────────
-            logger.info("Transcribing '%s' [lang=%s, task=%s] …", target_to_transcribe.name, language, task)
+            logger.info(
+                "Transcribing '%s' [lang=%s, task=%s, model=%s, device=%s, beam=%d] …",
+                target_to_transcribe.name, language, task, self._model_size, device_used, effective_beam_size,
+            )
             t0 = time.perf_counter()
 
-            raw_segments, info = self._model.transcribe(
-                str(target_to_transcribe),
-                language=language,
-                task=task,
-                beam_size=beam_size,
-                word_timestamps=word_timestamps,
-                vad_filter=vad_filter,
-                vad_parameters={
-                    "min_silence_duration_ms": 500,
-                    "speech_pad_ms": 400,
-                },
-            )
+            extra_whisper_kw: dict[str, Any] = {}
+            if initial_prompt and initial_prompt.strip():
+                extra_whisper_kw["initial_prompt"] = initial_prompt.strip()[:220]
+            if hotwords and hotwords.strip():
+                extra_whisper_kw["hotwords"] = hotwords.strip()[:220]
+
+            use_batched = False
+            if type(self._model).__name__ == "WhisperModel":
+                try:
+                    from faster_whisper import BatchedInferencePipeline
+                    batched_pipe = BatchedInferencePipeline(model=self._model)
+                    batch_sz = 16 if device_used == "cuda" else 8
+                    raw_segments, info = batched_pipe.transcribe(
+                        str(target_to_transcribe),
+                        language=language,
+                        task=task,
+                        beam_size=effective_beam_size,
+                        word_timestamps=word_timestamps,
+                        batch_size=batch_sz,
+                        condition_on_previous_text=False,
+                        repetition_penalty=1.15,
+                        no_repeat_ngram_size=4,
+                        vad_filter=vad_filter,
+                        vad_parameters={
+                            "min_silence_duration_ms": 500,
+                            "speech_pad_ms": 400,
+                        },
+                        **extra_whisper_kw,
+                    )
+                    use_batched = True
+                except Exception as bat_err:
+                    logger.debug("BatchedInferencePipeline unavailable/skipped (%s); using standard transcribe.", bat_err)
+
+            if not use_batched:
+                raw_segments, info = self._model.transcribe(
+                    str(target_to_transcribe),
+                    language=language,
+                    task=task,
+                    beam_size=effective_beam_size,
+                    word_timestamps=word_timestamps,
+                    vad_filter=vad_filter,
+                    vad_parameters={
+                        "min_silence_duration_ms": 500,
+                        "speech_pad_ms": 400,
+                    },
+                    **extra_whisper_kw,
+                )
 
             total_dur = getattr(info, "duration", 0.0) or 1.0
 
             # Materialise generator into list
             segments: list[TranscriptionSegment] = []
+            last_logged_decile = 0
             for raw_seg in raw_segments:
-                if progress_cb and total_dur > 0:
-                    pct = min(0.1 + 0.85 * (raw_seg.end / total_dur), 0.95)
-                    progress_cb(pct)
+                if total_dur > 0:
+                    ratio = min(max(raw_seg.end / total_dur, 0.0), 1.0)
+                    if progress_cb:
+                        pct = min(0.1 + 0.85 * ratio, 0.95)
+                        progress_cb(pct)
+                    decile = int(ratio * 10)
+                    if decile > last_logged_decile:
+                        last_logged_decile = decile
+                        logger.info(
+                            "Transcription progress: %d%% (%.1fs / %.1fs)",
+                            decile * 10, raw_seg.end, total_dur,
+                        )
                 words = []
                 if word_timestamps and raw_seg.words:
                     words = [
@@ -482,6 +640,22 @@ class TranscriptionService:
             if chunk_subtitles:
                 segments = chunk_segments(segments, max_words=max_words_per_chunk)
 
+            # Stamp canonical segment identity & provenance on every segment
+            for s_idx, seg in enumerate(segments):
+                if not seg.segment_id:
+                    seg.segment_id = f"{audio_hash[:12]}_{s_idx:04d}"
+                if not seg.source_audio_hash:
+                    seg.source_audio_hash = audio_hash
+                if not seg.original_text:
+                    seg.original_text = seg.text
+                if not seg.source_language:
+                    seg.source_language = detected_language
+                if not seg.model_used:
+                    seg.model_used = self._model_size
+                if not seg.task_used:
+                    seg.task_used = task
+                seg.pipeline_version = cache_pipeline_ver
+
             logger.info(
                 "Transcription complete: %d chunked segments | language=%s | %.1f s",
                 len(segments), detected_language, elapsed,
@@ -499,7 +673,7 @@ class TranscriptionService:
             )
 
             # ── Persist to DB ──────────────────────────────────────────────────────
-            self._persist(result, project_id, audio_path, task=task)
+            self._persist(result, project_id, audio_path, task=task, pipeline_version=cache_pipeline_ver)
 
             if progress_cb:
                 progress_cb(1.0)
@@ -523,7 +697,12 @@ class TranscriptionService:
     # ── Internal helpers ───────────────────────────────────────────────────────
 
     def _persist(
-        self, result: TranscriptionResult, project_id: Optional[int], audio_path: Path, task: str = "transcribe"
+        self,
+        result: TranscriptionResult,
+        project_id: Optional[int],
+        audio_path: Path,
+        task: str = "transcribe",
+        pipeline_version: str = TRANSCRIPTION_PIPELINE_VERSION,
     ) -> None:
         """Save audio asset and transcription to SQLite."""
         try:
@@ -542,6 +721,7 @@ class TranscriptionService:
                 language=result.language,
                 model_used=result.model_used,
                 task=task,
+                pipeline_version=pipeline_version,
             )
             logger.info("Transcription persisted to database.")
         except Exception as exc:

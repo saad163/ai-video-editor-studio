@@ -648,11 +648,19 @@ class StudioView(QWidget):
         clips_row.addWidget(self.btn_review_interview_clips)
         box_clips_layout.addLayout(clips_row)
 
-        # Paste Comp YouTube Video Link text input paired with a primary Scan Clips button
+        # Paste Comp YouTube Video Link text input paired with Local Video import & Scan Clips button
         yt_row = QHBoxLayout()
         yt_row.setSpacing(6)
         self.edit_youtube_link = QLineEdit()
-        self.edit_youtube_link.setPlaceholderText("Paste YouTube link (e.g. https://www.youtube.co...")
+        self.edit_youtube_link.setPlaceholderText("Paste YouTube link or choose a Local Video...")
+
+        self.btn_import_local_interview = QPushButton("📁 Local Video")
+        self.btn_import_local_interview.setFixedHeight(30)
+        self.btn_import_local_interview.setToolTip("Import an already-downloaded local video file for interview scanning.")
+        self.btn_import_local_interview.setStyleSheet(
+            "background-color: #1E293B; color: #E2E8F0; border: 1px solid #334155; border-radius: 5px; padding: 4px 10px; font-size: 11px; font-weight: 600;"
+        )
+        self.btn_import_local_interview.clicked.connect(self._on_import_local_interview_clicked)
 
         self.chk_interview_relax_filter = QCheckBox("Include all scenes")
         self.chk_interview_relax_filter.setToolTip("Disable strict face/interview filtering and include all detected video scenes/cuts.")
@@ -666,9 +674,40 @@ class StudioView(QWidget):
         self.btn_scan_youtube.clicked.connect(self._on_scan_youtube_clicked)
 
         yt_row.addWidget(self.edit_youtube_link, stretch=1)
+        yt_row.addWidget(self.btn_import_local_interview)
         yt_row.addWidget(self.chk_interview_relax_filter)
         yt_row.addWidget(self.btn_scan_youtube)
         box_clips_layout.addLayout(yt_row)
+
+        # Optional user-authorized YouTube authentication selector (never extracts cookies unless explicitly chosen)
+        auth_row = QHBoxLayout()
+        auth_row.setSpacing(6)
+        lbl_yt_auth = QLabel("YouTube Auth (Optional):")
+        lbl_yt_auth.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        self.combo_youtube_auth = QComboBox()
+        self.combo_youtube_auth.addItem("None (Unauthenticated - Default)", "none")
+        self.combo_youtube_auth.addItem("Browser: Chrome (Authorized)", "chrome")
+        self.combo_youtube_auth.addItem("Browser: Edge (Authorized)", "edge")
+        self.combo_youtube_auth.addItem("Browser: Firefox (Authorized)", "firefox")
+        self.combo_youtube_auth.addItem("cookies.txt File (Authorized)", "cookies_file")
+        self.combo_youtube_auth.setToolTip(
+            "Only used if YouTube requires sign-in/bot check. Browser cookies are never accessed unless explicitly selected."
+        )
+        self.combo_youtube_auth.currentIndexChanged.connect(self._on_youtube_auth_changed)
+
+        self._youtube_cookies_file: Optional[str] = None
+        self.btn_browse_cookies_txt = QPushButton("Browse cookies.txt...")
+        self.btn_browse_cookies_txt.setFixedHeight(26)
+        self.btn_browse_cookies_txt.setVisible(False)
+        self.btn_browse_cookies_txt.setStyleSheet(
+            "background-color: #1E293B; color: #CBD5E1; border: 1px solid #334155; border-radius: 4px; padding: 2px 8px; font-size: 11px;"
+        )
+        self.btn_browse_cookies_txt.clicked.connect(self._on_browse_cookies_txt_clicked)
+
+        auth_row.addWidget(lbl_yt_auth)
+        auth_row.addWidget(self.combo_youtube_auth, stretch=1)
+        auth_row.addWidget(self.btn_browse_cookies_txt)
+        box_clips_layout.addLayout(auth_row)
 
         self.bar_interview_scan = QProgressBar()
         self.bar_interview_scan.setFixedHeight(4)
@@ -2004,14 +2043,25 @@ class StudioView(QWidget):
             QMessageBox.warning(self, "Video Link Required", "Please enter a valid YouTube or video URL to scan.")
             return
 
-        from services.interview_scanner import is_valid_video_url
-        if not is_valid_video_url(url):
+        from services.interview_scanner import is_valid_video_source
+        if not is_valid_video_source(url):
             QMessageBox.warning(
                 self,
-                "Invalid URL",
-                f"'{url}' does not appear to be a valid video URL.\nPlease enter an http:// or https:// link."
+                "Invalid Video Source",
+                f"'{url}' is neither a valid http/https video URL nor an existing local video file.\n"
+                "Please enter a valid YouTube/web link or click '📁 Local Video' to choose a file."
             )
             return
+
+        auth_mode = "none"
+        if hasattr(self, "combo_youtube_auth"):
+            auth_mode = str(self.combo_youtube_auth.currentData() or "none")
+        cookies_file = getattr(self, "_youtube_cookies_file", None)
+        if auth_mode == "cookies_file" and (not cookies_file or not Path(cookies_file).is_file()):
+            self._on_browse_cookies_txt_clicked()
+            cookies_file = getattr(self, "_youtube_cookies_file", None)
+            if not cookies_file or not Path(cookies_file).is_file():
+                return
 
         self.btn_scan_youtube.setEnabled(False)
         self.btn_scan_youtube.setText("⏳ Scanning...")
@@ -2024,7 +2074,14 @@ class StudioView(QWidget):
         from ui.workers.interview_scan_worker import InterviewScanWorker
         api_key = os.getenv("GEMINI_API_KEY")
         filter_mode = "all" if getattr(self, "chk_interview_relax_filter", None) and self.chk_interview_relax_filter.isChecked() else "strict"
-        self._scan_worker = InterviewScanWorker(url=url, api_key=api_key, filter_mode=filter_mode, parent=self)
+        self._scan_worker = InterviewScanWorker(
+            url=url,
+            api_key=api_key,
+            filter_mode=filter_mode,
+            auth_mode=auth_mode,
+            cookies_file=cookies_file,
+            parent=self,
+        )
         self._scan_worker.progress.connect(self._on_interview_scan_progress)
         self._scan_worker.status_message.connect(self._on_interview_scan_status_message)
         self._scan_worker.scan_finished.connect(self._on_interview_scan_finished)
@@ -2054,8 +2111,8 @@ class StudioView(QWidget):
         v_name = Path(video_path).name
         if not segments:
             self.edit_interview_clips.setText(f"0 man-to-man interview clips • {v_name}")
-            self.lbl_interview_scan_status.setText("⚠️ No man-to-man interview clips detected (toggle 'Include all scenes' to inspect all)")
-            self.lbl_status.setText(f"No strict man-to-man interview clips found in {v_name}")
+            self.lbl_interview_scan_status.setText("⚠️ No valid two-person interview clips were detected in this video.")
+            self.lbl_status.setText(f"No valid two-person interview clips were detected in {v_name}")
             self.interview_segments_scanned.emit(video_path, segments)
             return
 
@@ -2099,19 +2156,63 @@ class StudioView(QWidget):
         self.lbl_interview_scan_status.setText(f"✓ {len(confirmed)} clips confirmed ({total_dur:.1f}s)")
         self.lbl_status.setText(f"Confirmed {len(confirmed)} interview clips for video ({total_dur:.1f}s).")
 
+    def _on_import_local_interview_clicked(self) -> None:
+        """Let the user import a local video file directly for Template 3 interview scanning."""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Local Interview Video",
+            "",
+            "Video Files (*.mp4 *.mkv *.mov *.webm *.avi);;All Files (*.*)",
+        )
+        if path:
+            self.edit_youtube_link.setText(path)
+            self.lbl_interview_scan_status.setText(f"Local video ready: {Path(path).name} — click 'Scan Clips'")
+            self.lbl_interview_scan_status.setVisible(True)
+
+    def _on_youtube_auth_changed(self) -> None:
+        """Show cookies.txt browse button only when cookies_file auth mode is selected."""
+        if not hasattr(self, "combo_youtube_auth") or not hasattr(self, "btn_browse_cookies_txt"):
+            return
+        mode = str(self.combo_youtube_auth.currentData() or "none")
+        self.btn_browse_cookies_txt.setVisible(mode == "cookies_file")
+
+    def _on_browse_cookies_txt_clicked(self) -> None:
+        """Prompt user to select a Netscape-format cookies.txt file (never logged)."""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select YouTube cookies.txt File",
+            "",
+            "Cookies Text Files (*.txt);;All Files (*.*)",
+        )
+        if path:
+            self._youtube_cookies_file = path
+            if hasattr(self, "btn_browse_cookies_txt"):
+                self.btn_browse_cookies_txt.setText(f"✓ {Path(path).name}")
+
     def _on_interview_scan_failed(self, err_msg: str) -> None:
         self.btn_scan_youtube.setEnabled(True)
         self.btn_scan_youtube.setText("Scan Clips")
         self.bar_interview_scan.setVisible(False)
-        self.lbl_interview_scan_status.setText(f"✗ Scan failed: {err_msg[:40]}...")
+        self.lbl_interview_scan_status.setText(f"✗ Scan failed: {err_msg[:50]}...")
         self.lbl_status.setText(f"Interview scan failed: {err_msg[:60]}")
 
-        QMessageBox.warning(
-            self,
-            "Interview Scan Failed",
-            f"Could not download or scan the video link:\n\n{err_msg}\n\n"
-            "Please check the URL or your network connection."
-        )
+        low = err_msg.lower()
+        if "authentication" in low or "bot check" in low or "sign in" in low or "cookies" in low:
+            QMessageBox.warning(
+                self,
+                "YouTube Authentication Required",
+                f"{err_msg}\n\n"
+                "Recommended options:\n"
+                "1. Select 'Browser: Chrome / Edge / Firefox (Authorized)' under YouTube Auth.\n"
+                "2. Or export and select a 'cookies.txt' file.\n"
+                "3. Or click '📁 Local Video' to scan an already-downloaded video file."
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "Interview Scan Failed",
+                f"Could not process the video source:\n\n{err_msg}"
+            )
 
     def _toggle_interview_panel(self) -> None:
         is_collapsed = getattr(self, "_interview_panel_collapsed", False)
