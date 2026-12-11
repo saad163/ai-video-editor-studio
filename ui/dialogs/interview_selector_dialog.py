@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QUrl, QRect, QPoint, Signal
+from PySide6.QtCore import Qt, QEvent, QUrl, QRect, QPoint, Signal
 from PySide6.QtGui import (
     QPainter,
     QColor,
@@ -903,6 +903,13 @@ class InterviewSelectorDialog(QDialog):
         self._audio.setVolume(0.85)
 
         self.setWindowTitle("🎬 Interview Clip Selection, Trimming & Crop Studio")
+        self.setWindowFlags(
+            Qt.Window
+            | Qt.WindowMinimizeButtonHint
+            | Qt.WindowMaximizeButtonHint
+            | Qt.WindowCloseButtonHint
+            | Qt.WindowSystemMenuHint
+        )
         from PySide6.QtWidgets import QApplication
         screen = QApplication.primaryScreen()
         if screen:
@@ -1223,18 +1230,22 @@ class InterviewSelectorDialog(QDialog):
 
         header = self.table.horizontalHeader()
         header.setStretchLastSection(False)
+        header.setMinimumSectionSize(60)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
 
         self.table.setColumnWidth(0, 65)
-        self.table.setColumnWidth(2, 120)
-        self.table.setColumnWidth(3, 120)
-        self.table.setColumnWidth(4, 140)
+        self.table.setColumnWidth(1, 280)
+        self.table.setColumnWidth(2, 122)
+        self.table.setColumnWidth(3, 122)
+        self.table.setColumnWidth(4, 142)
         self.table.setColumnWidth(5, 168)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.table.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
 
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -1387,7 +1398,7 @@ class InterviewSelectorDialog(QDialog):
         self.combo_trim_zoom.addItem("1x", 1.0)
         self.combo_trim_zoom.addItem("2x", 2.0)
         self.combo_trim_zoom.addItem("4x", 4.0)
-        self.combo_trim_zoom.setFixedWidth(58)
+        self.combo_trim_zoom.setMinimumWidth(78)
         self.combo_trim_zoom.currentIndexChanged.connect(
             lambda: self.trim_timeline.set_zoom(float(self.combo_trim_zoom.currentData() or 1.0))
         )
@@ -2498,6 +2509,18 @@ class InterviewSelectorDialog(QDialog):
             self._player.setVideoSink(None)
         except Exception:
             pass
+
+    def changeEvent(self, event) -> None:
+        """Pause preview playback when minimized without losing any selection, trim, or crop state."""
+        if event.type() == QEvent.WindowStateChange and self.isMinimized():
+            if hasattr(self, "_player") and self._player is not None:
+                try:
+                    self._player.pause()
+                    if hasattr(self, "btn_play_pause"):
+                        self.btn_play_pause.setText("▶ Play")
+                except Exception:
+                    pass
+        super().changeEvent(event)
 
     def closeEvent(self, event) -> None:
         self._release_player()

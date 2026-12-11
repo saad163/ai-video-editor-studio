@@ -243,9 +243,20 @@ class VideoRenderWorker(QThread):
             )
             if is_template_3:
                 from services.interview_compiler import InterviewCompiler, InterviewCompileConfig
+                from services.audio_folder_importer import concatenate_voiceover_parts
+
+                master_vo_path = self.audio_path
+                if len(self.audio_paths) > 1:
+                    self.step_changed.emit("Combining Multipart Voiceover")
+                    self.status_message.emit(f"Merging {len(self.audio_paths)} voiceover parts seamlessly...")
+                    master_vo_path = concatenate_voiceover_parts(
+                        self.audio_paths,
+                        cfg.temp_dir / "multipart_vo",
+                    )
+
                 interview_cfg_dict = getattr(self, "interview_config", {}) or {}
                 compile_cfg = InterviewCompileConfig(
-                    audio_path=self.audio_path,
+                    audio_path=master_vo_path,
                     footage_path=self.videos_path or self.images_dir,
                     output_path=self.output_path,
                     title=self.project_title,

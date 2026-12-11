@@ -16,7 +16,8 @@ from typing import Any, Optional, Sequence
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QFileDialog, QComboBox, QCheckBox, QProgressBar, QFrame, QScrollArea,
-    QSlider, QMessageBox, QColorDialog, QListView, QGridLayout, QSizePolicy
+    QSlider, QMessageBox, QColorDialog, QListView, QGridLayout, QSizePolicy,
+    QTableWidget, QTableWidgetItem, QHeaderView
 )
 from PySide6.QtCore import Qt, Signal, QUrl
 from PySide6.QtGui import QDesktopServices, QColor, QPalette, QPixmap
@@ -228,50 +229,156 @@ class StudioView(QWidget):
 
         # 1. Voiceover Audio Dropzone Box
         vo_box = QFrame()
-        vo_box.setStyleSheet("background-color: #16161A; border: 1px solid #2C2C35; border-radius: 8px; padding: 10px;")
+        vo_box.setObjectName("voBox")
+        vo_box.setStyleSheet("""
+            QFrame#voBox {
+                background-color: #16161A;
+                border: 1px solid #2C2C35;
+                border-radius: 8px;
+            }
+            QFrame#voBox QLabel {
+                border: none;
+                padding: 0px;
+                background: transparent;
+            }
+        """)
         vo_layout = QVBoxLayout(vo_box)
-        vo_layout.setSpacing(6)
+        vo_layout.setContentsMargins(12, 12, 12, 12)
+        vo_layout.setSpacing(8)
 
         vo_header = QHBoxLayout()
-        vo_tag = QLabel("🎙️ Voiceover Audio Track (.mp3, .wav)")
+        vo_tag = QLabel("🎙️ Voiceover Audio Track (.mp3, .wav, .m4a, .aac, .flac, .ogg)")
         vo_tag.setStyleSheet("font-size: 12px; font-weight: 700; color: #F4F4F5;")
         self.lbl_vo_badge = QLabel("Select Audio")
-        self.lbl_vo_badge.setStyleSheet("background-color: #2A1D16; color: #FB923C; border: 1px solid #7C2D12; border-radius: 4px; font-size: 9px; font-weight: 700; padding: 1px 6px;")
+        self.lbl_vo_badge.setStyleSheet(
+            "QLabel { background-color: #2A1D16; color: #FB923C; border: 1px solid #7C2D12; "
+            "border-radius: 4px; font-size: 10px; font-weight: 700; padding: 2px 8px; }"
+        )
         vo_header.addWidget(vo_tag)
         vo_header.addStretch()
         vo_header.addWidget(self.lbl_vo_badge)
         vo_layout.addLayout(vo_header)
 
-        # Audio file input line & buttons (Supports Single Audio & Multi-Part Audio)
+        # Audio file input line & unclipped action buttons (Single, Folder Import, Add Parts)
         audio_row = QHBoxLayout()
         audio_row.setSpacing(6)
         self.edit_audio = QLineEdit()
-        self.edit_audio.setPlaceholderText("Select voiceover audio (or multi-part: part 1.mp3, part 2.mp3)...")
+        self.edit_audio.setPlaceholderText("Select voiceover audio or import an audio folder...")
+        self.edit_audio.setMinimumHeight(32)
         self.edit_audio.textChanged.connect(self._on_audio_changed)
 
-        btn_browse_audio = QPushButton("Browse Audio")
-        btn_browse_audio.setObjectName("secondaryButton")
-        btn_browse_audio.setFixedWidth(105)
-        btn_browse_audio.setToolTip("Select single audio or multiple audio parts")
-        btn_browse_audio.clicked.connect(self._browse_audio)
+        self.btn_browse_audio = QPushButton("Browse Audio")
+        self.btn_browse_audio.setObjectName("secondaryButton")
+        self.btn_browse_audio.setMinimumHeight(32)
+        self.btn_browse_audio.setStyleSheet("font-size: 11px; font-weight: 600; padding: 4px 10px;")
+        self.btn_browse_audio.setMinimumWidth(self.btn_browse_audio.fontMetrics().horizontalAdvance("Browse Audio") + 24)
+        self.btn_browse_audio.setToolTip("Select single audio or multiple audio files")
+        self.btn_browse_audio.clicked.connect(self._browse_audio)
 
-        btn_add_parts = QPushButton("+ Add Parts")
-        btn_add_parts.setObjectName("secondaryButton")
-        btn_add_parts.setFixedWidth(85)
-        btn_add_parts.setToolTip("Add more audio parts to the queue")
-        btn_add_parts.clicked.connect(self._add_more_parts)
+        self.btn_browse_folder = QPushButton("📁 Browse Folder")
+        self.btn_browse_folder.setObjectName("primaryButton")
+        self.btn_browse_folder.setMinimumHeight(32)
+        self.btn_browse_folder.setStyleSheet(
+            "QPushButton { background-color: #EA580C; color: #FFFFFF; border: none; border-radius: 5px; font-size: 11px; font-weight: 700; padding: 4px 12px; }"
+            "QPushButton:hover { background-color: #F97316; }"
+        )
+        self.btn_browse_folder.setMinimumWidth(self.btn_browse_folder.fontMetrics().horizontalAdvance("📁 Browse Folder") + 28)
+        self.btn_browse_folder.setToolTip("Automatically import and numerically sort all voiceover audio parts inside a folder")
+        self.btn_browse_folder.clicked.connect(self._browse_audio_folder)
 
-        btn_clear_audio = QPushButton("✕")
-        btn_clear_audio.setObjectName("secondaryButton")
-        btn_clear_audio.setFixedWidth(30)
-        btn_clear_audio.setToolTip("Clear selected audio")
-        btn_clear_audio.clicked.connect(lambda: self.edit_audio.clear())
+        self.btn_add_parts = QPushButton("+ Add Parts")
+        self.btn_add_parts.setObjectName("secondaryButton")
+        self.btn_add_parts.setMinimumHeight(32)
+        self.btn_add_parts.setStyleSheet("font-size: 11px; font-weight: 600; padding: 4px 10px;")
+        self.btn_add_parts.setMinimumWidth(self.btn_add_parts.fontMetrics().horizontalAdvance("+ Add Parts") + 24)
+        self.btn_add_parts.setToolTip("Add more audio parts to the queue")
+        self.btn_add_parts.clicked.connect(self._add_more_parts)
+
+        self.btn_clear_audio = QPushButton("✕")
+        self.btn_clear_audio.setObjectName("secondaryButton")
+        self.btn_clear_audio.setFixedSize(32, 32)
+        self.btn_clear_audio.setStyleSheet("padding: 0px; font-weight: 700;")
+        self.btn_clear_audio.setToolTip("Clear all selected audio parts")
+        self.btn_clear_audio.clicked.connect(self._clear_all_audio_parts)
 
         audio_row.addWidget(self.edit_audio, stretch=1)
-        audio_row.addWidget(btn_browse_audio)
-        audio_row.addWidget(btn_add_parts)
-        audio_row.addWidget(btn_clear_audio)
+        audio_row.addWidget(self.btn_clear_audio)
         vo_layout.addLayout(audio_row)
+
+        audio_btn_row = QHBoxLayout()
+        audio_btn_row.setSpacing(8)
+        audio_btn_row.addWidget(self.btn_browse_audio)
+        audio_btn_row.addWidget(self.btn_browse_folder)
+        audio_btn_row.addWidget(self.btn_add_parts)
+        audio_btn_row.addStretch()
+        vo_layout.addLayout(audio_btn_row)
+
+        # Multipart Audio Parts List Panel (shown when >= 1 audio part is loaded)
+        self.audio_parts_panel = QFrame()
+        self.audio_parts_panel.setObjectName("audioPartsPanel")
+        self.audio_parts_panel.setStyleSheet(
+            "QFrame#audioPartsPanel { background-color: #111319; border: 1px solid #272935; border-radius: 6px; }"
+        )
+        self.audio_parts_panel.setVisible(False)
+        parts_layout = QVBoxLayout(self.audio_parts_panel)
+        parts_layout.setContentsMargins(8, 8, 8, 8)
+        parts_layout.setSpacing(6)
+
+        parts_hdr = QHBoxLayout()
+        parts_hdr.setSpacing(6)
+        self.lbl_audio_summary = QLabel("✓ 0 audio parts • 00:00.0")
+        self.lbl_audio_summary.setStyleSheet("font-size: 11px; font-weight: 700; color: #34D399;")
+
+        self.btn_audio_autosort = QPushButton("⇅ Auto Sort")
+        self.btn_audio_autosort.setObjectName("secondaryButton")
+        self.btn_audio_autosort.setMinimumHeight(28)
+        self.btn_audio_autosort.setStyleSheet("font-size: 10px; font-weight: 600; padding: 2px 10px;")
+        self.btn_audio_autosort.setToolTip("Sort audio parts using natural numerical order (1, 2, 3, 10...)")
+        self.btn_audio_autosort.clicked.connect(self._auto_sort_audio_parts)
+
+        self.btn_audio_clear_list = QPushButton("Clear All")
+        self.btn_audio_clear_list.setObjectName("secondaryButton")
+        self.btn_audio_clear_list.setMinimumHeight(28)
+        self.btn_audio_clear_list.setStyleSheet("font-size: 10px; font-weight: 600; padding: 2px 10px;")
+        self.btn_audio_clear_list.clicked.connect(self._clear_all_audio_parts)
+
+        parts_hdr.addWidget(self.lbl_audio_summary, stretch=1)
+        parts_hdr.addWidget(self.btn_audio_autosort)
+        parts_hdr.addWidget(self.btn_audio_clear_list)
+        parts_layout.addLayout(parts_hdr)
+
+        self.lbl_audio_warning = QLabel("")
+        self.lbl_audio_warning.setWordWrap(True)
+        self.lbl_audio_warning.setStyleSheet(
+            "QLabel { background-color: #2A1D16; color: #FBBF24; border: 1px solid #92400E; "
+            "border-radius: 4px; font-size: 10px; font-weight: 600; padding: 4px 8px; }"
+        )
+        self.lbl_audio_warning.setVisible(False)
+        parts_layout.addWidget(self.lbl_audio_warning)
+
+        self.table_audio_parts = QTableWidget(0, 6)
+        self.table_audio_parts.setHorizontalHeaderLabels(["#", "Audio File", "Duration", "Timeline", "Order", "Remove"])
+        self.table_audio_parts.verticalHeader().setVisible(False)
+        self.table_audio_parts.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table_audio_parts.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table_audio_parts.setMaximumHeight(168)
+        self.table_audio_parts.setStyleSheet(
+            "QTableWidget { background-color: #14161D; border: 1px solid #27272A; border-radius: 4px; color: #E2E8F0; font-size: 11px; }"
+            "QHeaderView::section { background-color: #1A1D26; color: #94A3B8; border: none; padding: 4px; font-size: 10px; font-weight: 700; }"
+        )
+        ah = self.table_audio_parts.horizontalHeader()
+        ah.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        ah.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        ah.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        ah.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        ah.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        ah.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.table_audio_parts.setColumnWidth(0, 32)
+        self.table_audio_parts.setColumnWidth(4, 64)
+        self.table_audio_parts.setColumnWidth(5, 52)
+        parts_layout.addWidget(self.table_audio_parts)
+
+        vo_layout.addWidget(self.audio_parts_panel)
         media_layout.addWidget(vo_box)
 
         # 2. Unified Footage & Assets Folder Box
@@ -1622,51 +1729,190 @@ class StudioView(QWidget):
             self,
             "Select Voiceover Audio Part(s)",
             "",
-            "Audio Files (*.mp3 *.wav *.m4a *.flac *.aac);;All Files (*.*)",
+            "Audio Files (*.mp3 *.wav *.m4a *.aac *.flac *.ogg);;All Files (*.*)",
         )
         if files:
-            from services.character_matcher import natural_sort_key
-            self._audio_paths = sorted([Path(f) for f in files], key=lambda p: natural_sort_key(p.name))
-            if len(self._audio_paths) == 1:
-                self.edit_audio.setText(str(self._audio_paths[0]))
-            else:
-                self.edit_audio.setText("; ".join(str(p) for p in self._audio_paths))
+            from services.audio_folder_importer import natural_audio_sort_key
+            ordered = sorted([Path(f) for f in files], key=natural_audio_sort_key)
+            self._set_audio_parts_list(ordered)
+
+    def _browse_audio_folder(self) -> None:
+        """Select a folder and automatically import all supported voiceover audio files in natural numerical order."""
+        folder = QFileDialog.getExistingDirectory(self, "Select Voiceover Audio Folder")
+        if folder:
+            self.load_audio_folder(Path(folder))
+
+    def load_audio_folder(self, folder_path: Path) -> None:
+        """Discover, naturally sort, validate, and load all supported voiceover files from folder_path."""
+        from services.audio_folder_importer import discover_voiceover_folder
+
+        discovery = discover_voiceover_folder(Path(folder_path))
+        if not discovery.parts:
+            warn_msg = "\n".join(discovery.warnings) if discovery.warnings else "No supported audio files found in folder."
+            QMessageBox.warning(self, "No Audio Files Found", warn_msg)
+            return
+
+        self._set_audio_parts_list([p.path for p in discovery.parts], precomputed=discovery)
 
     def _add_more_parts(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "Add Voiceover Audio Part(s)",
             "",
-            "Audio Files (*.mp3 *.wav *.m4a *.flac *.aac);;All Files (*.*)",
+            "Audio Files (*.mp3 *.wav *.m4a *.aac *.flac *.ogg);;All Files (*.*)",
         )
         if files:
-            from services.character_matcher import natural_sort_key
+            from services.audio_folder_importer import natural_audio_sort_key
             existing = list(self._audio_paths)
+            seen = {str(p.resolve()) if p.exists() else str(p) for p in existing}
             for f in files:
                 p = Path(f)
-                if p not in existing:
+                key = str(p.resolve()) if p.exists() else str(p)
+                if key not in seen:
                     existing.append(p)
-            self._audio_paths = sorted(existing, key=lambda p: natural_sort_key(p.name))
-            if len(self._audio_paths) == 1:
-                self.edit_audio.setText(str(self._audio_paths[0]))
+                    seen.add(key)
+            ordered = sorted(existing, key=natural_audio_sort_key)
+            self._set_audio_parts_list(ordered)
+
+    def _auto_sort_audio_parts(self) -> None:
+        from services.audio_folder_importer import natural_audio_sort_key
+        if self._audio_paths:
+            ordered = sorted(list(self._audio_paths), key=natural_audio_sort_key)
+            self._set_audio_parts_list(ordered)
+
+    def _clear_all_audio_parts(self) -> None:
+        self._audio_paths = []
+        self.edit_audio.clear()
+
+    def _move_audio_part(self, index: int, delta: int) -> None:
+        new_idx = index + delta
+        if 0 <= index < len(self._audio_paths) and 0 <= new_idx < len(self._audio_paths):
+            paths = list(self._audio_paths)
+            paths[index], paths[new_idx] = paths[new_idx], paths[index]
+            self._set_audio_parts_list(paths)
+
+    def _remove_audio_part(self, index: int) -> None:
+        if 0 <= index < len(self._audio_paths):
+            paths = list(self._audio_paths)
+            paths.pop(index)
+            self._set_audio_parts_list(paths)
+
+    def _set_audio_parts_list(self, paths: list[Path], precomputed=None) -> None:
+        """Update self._audio_paths, sync edit_audio without re-sorting, and refresh multipart UI table."""
+        from services.audio_folder_importer import build_audio_parts_summary
+        from ui.dialogs.interview_selector_dialog import format_seconds_to_mmss
+
+        self._audio_paths = list(paths)
+        self.edit_audio.blockSignals(True)
+        if not self._audio_paths:
+            self.edit_audio.setText("")
+        elif len(self._audio_paths) == 1:
+            self.edit_audio.setText(str(self._audio_paths[0]))
+        else:
+            self.edit_audio.setText("; ".join(str(p) for p in self._audio_paths))
+        self.edit_audio.blockSignals(False)
+
+        if not self._audio_paths:
+            self.lbl_vo_badge.setText("Select Audio")
+            self.lbl_vo_badge.setStyleSheet(
+                "QLabel { background-color: #2A1D16; color: #FB923C; border: 1px solid #7C2D12; "
+                "border-radius: 4px; font-size: 10px; font-weight: 700; padding: 2px 8px; }"
+            )
+            if hasattr(self, "audio_parts_panel"):
+                self.audio_parts_panel.setVisible(False)
+                self.table_audio_parts.setRowCount(0)
+            return
+
+        summary = precomputed or build_audio_parts_summary(self._audio_paths, check_sequence_warnings=True)
+        parts = summary.parts
+        total_dur = summary.total_duration_sec
+
+        if hasattr(self, "audio_parts_panel"):
+            self.audio_parts_panel.setVisible(len(self._audio_paths) >= 1)
+            dur_str = format_seconds_to_mmss(total_dur, show_decimals=True)
+            self.lbl_audio_summary.setText(f"✓ {len(parts)} audio part(s) detected • Total: {dur_str}")
+
+            if summary.warnings:
+                self.lbl_audio_warning.setText("⚠ " + " | ".join(summary.warnings[:3]))
+                self.lbl_audio_warning.setVisible(True)
             else:
-                self.edit_audio.setText("; ".join(str(p) for p in self._audio_paths))
+                self.lbl_audio_warning.setVisible(False)
+
+            self.table_audio_parts.setRowCount(len(parts))
+            for r_idx, info in enumerate(parts):
+                self.table_audio_parts.setRowHeight(r_idx, 30)
+                item_seq = QTableWidgetItem(f"{info.seq_num}.")
+                item_seq.setTextAlignment(Qt.AlignCenter)
+                self.table_audio_parts.setItem(r_idx, 0, item_seq)
+
+                item_name = QTableWidgetItem(info.filename)
+                item_name.setToolTip(str(info.path))
+                self.table_audio_parts.setItem(r_idx, 1, item_name)
+
+                item_dur = QTableWidgetItem(format_seconds_to_mmss(info.duration_sec, show_decimals=True))
+                item_dur.setTextAlignment(Qt.AlignCenter)
+                self.table_audio_parts.setItem(r_idx, 2, item_dur)
+
+                t_range = f"{format_seconds_to_mmss(info.cumulative_start_sec)} → {format_seconds_to_mmss(info.cumulative_end_sec)}"
+                item_tl = QTableWidgetItem(t_range)
+                item_tl.setTextAlignment(Qt.AlignCenter)
+                self.table_audio_parts.setItem(r_idx, 3, item_tl)
+
+                # Move Up / Down buttons
+                ord_w = QWidget()
+                ord_l = QHBoxLayout(ord_w)
+                ord_l.setContentsMargins(2, 2, 2, 2)
+                ord_l.setSpacing(2)
+                btn_up = QPushButton("▲")
+                btn_up.setFixedSize(26, 22)
+                btn_up.setEnabled(r_idx > 0)
+                btn_up.clicked.connect(lambda _c=False, i=r_idx: self._move_audio_part(i, -1))
+                btn_dn = QPushButton("▼")
+                btn_dn.setFixedSize(26, 22)
+                btn_dn.setEnabled(r_idx < len(parts) - 1)
+                btn_dn.clicked.connect(lambda _c=False, i=r_idx: self._move_audio_part(i, 1))
+                ord_l.addWidget(btn_up)
+                ord_l.addWidget(btn_dn)
+                self.table_audio_parts.setCellWidget(r_idx, 4, ord_w)
+
+                # Remove button
+                rem_w = QWidget()
+                rem_l = QHBoxLayout(rem_w)
+                rem_l.setContentsMargins(2, 2, 2, 2)
+                rem_l.setAlignment(Qt.AlignCenter)
+                btn_rem = QPushButton("✕")
+                btn_rem.setFixedSize(26, 22)
+                btn_rem.setToolTip(f"Remove {info.filename}")
+                btn_rem.clicked.connect(lambda _c=False, i=r_idx: self._remove_audio_part(i))
+                rem_l.addWidget(btn_rem)
+                self.table_audio_parts.setCellWidget(r_idx, 5, rem_w)
+
+        # Update top VO badge
+        if len(self._audio_paths) > 1:
+            self.lbl_vo_badge.setText(f"{len(self._audio_paths)} Parts ({format_seconds_to_mmss(total_dur)})")
+            self.lbl_vo_badge.setStyleSheet(
+                "QLabel { background-color: #064E3B; color: #34D399; border: 1px solid #059669; "
+                "border-radius: 4px; font-size: 10px; font-weight: 700; padding: 2px 8px; }"
+            )
+        else:
+            p = self._audio_paths[0]
+            if p.exists():
+                self.lbl_vo_badge.setText(f"✓ {p.name[:24]}")
+                self.lbl_vo_badge.setStyleSheet(
+                    "QLabel { background-color: #064E3B; color: #34D399; border: 1px solid #059669; "
+                    "border-radius: 4px; font-size: 10px; font-weight: 700; padding: 2px 8px; }"
+                )
 
     def _on_audio_changed(self, text: str) -> None:
         text = text.strip()
         if not text:
-            self._audio_paths = []
-            self.lbl_vo_badge.setText("Select Audio")
-            self.lbl_vo_badge.setStyleSheet(
-                "background-color: #2A1D16; color: #FB923C; border: 1px solid #7C2D12; "
-                "border-radius: 4px; font-size: 9px; font-weight: 700; padding: 1px 6px;"
-            )
+            self._set_audio_parts_list([])
             return
 
-        from services.character_matcher import natural_sort_key
+        from services.audio_folder_importer import natural_audio_sort_key
         raw_parts = [p.strip() for p in text.split(";") if p.strip()]
-        paths = sorted([Path(p) for p in raw_parts], key=lambda p: natural_sort_key(p.name))
-        self._audio_paths = paths
+        paths = sorted([Path(p) for p in raw_parts], key=natural_audio_sort_key)
+        self._set_audio_parts_list(paths)
 
         all_exist = all(p.exists() and p.is_file() for p in paths)
         if not all_exist or not paths:
@@ -2426,9 +2672,12 @@ class StudioView(QWidget):
         if getattr(self, "_worker", None) is not None and self._worker.isRunning():
             return
         audio_text = self.edit_audio.text().strip()
-        from services.character_matcher import natural_sort_key
         raw_parts = [p.strip() for p in audio_text.split(";") if p.strip()]
-        audio_paths = sorted([Path(p) for p in raw_parts], key=lambda p: natural_sort_key(p.name)) if raw_parts else []
+        # Preserve exact user-configured part order in self._audio_paths when matching
+        if getattr(self, "_audio_paths", None) and len(self._audio_paths) == len(raw_parts):
+            audio_paths = list(self._audio_paths)
+        else:
+            audio_paths = [Path(p) for p in raw_parts] if raw_parts else []
         audio_path = audio_paths[0] if audio_paths else Path(audio_text)
 
         assets_dir = Path(self.edit_assets.text().strip()) if hasattr(self, "edit_assets") and self.edit_assets.text().strip() else None
