@@ -1,0 +1,27 @@
+AI Video Editor Studio — Bundled Sound Effects License & Attribution
+====================================================================
+
+All 16 built-in transition sound effects in this directory (`assets/sfx/*.wav`)
+are 100% original procedural DSP audio assets synthesized mathematically inside
+`services/sfx_manager.py` specifically for AI Video Editor Studio:
+
+  1. whoosh_fast.wav              - Fast Whoosh
+  2. whoosh_deep.wav              - Deep Swoosh
+  3. swish_clean.wav              - Clean Swish
+  4. glitch_digital.wav           - Digital Glitch
+  5. riser_short.wav              - Short Riser
+  6. pop_smooth.wav               - Smooth Pop
+  7. whoosh_soft_cinematic.wav    - Soft Cinematic Whoosh
+  8. swipe_air_elegant.wav        - Elegant Air Swipe
+  9. swoosh_gentle.wav            - Gentle Swoosh
+ 10. impact_subtle_cinematic.wav  - Subtle Cinematic Impact
+ 11. transition_luxury.wav        - Luxury Transition
+ 12. sweep_ambient.wav            - Ambient Sweep
+ 13. whoosh_reverse_soft.wav      - Soft Reverse Whoosh
+ 14. rise_airy_light.wav          - Light Airy Rise
+ 15. swipe_documentary_clean.wav  - Clean Documentary Swipe
+ 16. pop_minimal_soft.wav         - Minimal Soft Pop
+
+Origin: Original procedural DSP synthesis (48 kHz, 16-bit mono PCM WAV).
+License: Royalty-free / Commercial & standalone redistribution permitted with
+AI Video Editor Studio without third-party copyright restrictions.

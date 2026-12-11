@@ -79,6 +79,66 @@ CURATED_SFX_CATALOG: list[dict[str, str]] = [
         "filename": "pop_smooth.wav",
         "description": "Minimalist resonant scene cut impulse",
     },
+    {
+        "id": "whoosh_soft_cinematic",
+        "name": "Soft Cinematic Whoosh",
+        "filename": "whoosh_soft_cinematic.wav",
+        "description": "Warm, silky cinematic air whoosh for documentary cuts",
+    },
+    {
+        "id": "swipe_air_elegant",
+        "name": "Elegant Air Swipe",
+        "filename": "swipe_air_elegant.wav",
+        "description": "Light, refined air swipe with gentle upper sheen",
+    },
+    {
+        "id": "swoosh_gentle",
+        "name": "Gentle Swoosh",
+        "filename": "swoosh_gentle.wav",
+        "description": "Smooth low-mid satin swoosh without harshness",
+    },
+    {
+        "id": "impact_subtle_cinematic",
+        "name": "Subtle Cinematic Impact",
+        "filename": "impact_subtle_cinematic.wav",
+        "description": "Controlled warm sub-boom impact for chapter transitions",
+    },
+    {
+        "id": "transition_luxury",
+        "name": "Luxury Transition",
+        "filename": "transition_luxury.wav",
+        "description": "Velvety harmonic shimmer paired with soft air swell",
+    },
+    {
+        "id": "sweep_ambient",
+        "name": "Ambient Sweep",
+        "filename": "sweep_ambient.wav",
+        "description": "Atmospheric pad-like stereo-warmth sweep across scenes",
+    },
+    {
+        "id": "whoosh_reverse_soft",
+        "name": "Soft Reverse Whoosh",
+        "filename": "whoosh_reverse_soft.wav",
+        "description": "Gentle reverse-envelope suction swell into a cut",
+    },
+    {
+        "id": "rise_airy_light",
+        "name": "Light Airy Rise",
+        "filename": "rise_airy_light.wav",
+        "description": "Delicate rising breathy shimmer without harsh highs",
+    },
+    {
+        "id": "swipe_documentary_clean",
+        "name": "Clean Documentary Swipe",
+        "filename": "swipe_documentary_clean.wav",
+        "description": "Neutral, crisp editorial swipe ideal for news & interviews",
+    },
+    {
+        "id": "pop_minimal_soft",
+        "name": "Minimal Soft Pop",
+        "filename": "pop_minimal_soft.wav",
+        "description": "Subtle rounded organic bubble/pop for graphic reveals",
+    },
 ]
 
 
@@ -169,6 +229,114 @@ def synthesize_sfx_audio(sfx_id: str, sample_rate: int = DEFAULT_SAMPLE_RATE) ->
             val = int(tone * env * 28000.0)
             samples.append(max(-32767, min(32767, val)))
 
+    elif sfx_id == "whoosh_soft_cinematic":
+        # 0.62s smooth lowpass air whoosh + warm sub swell
+        return _synth_filtered_whoosh(dur=0.62, f_low=110.0, f_high=480.0, cutoff_min=0.02, cutoff_max=0.14, seed=101, sample_rate=sample_rate)
+
+    elif sfx_id == "swipe_air_elegant":
+        # 0.42s airy refined swipe (band-shaped noise + soft breath)
+        return _synth_filtered_whoosh(dur=0.42, f_low=260.0, f_high=920.0, cutoff_min=0.06, cutoff_max=0.28, seed=202, sample_rate=sample_rate)
+
+    elif sfx_id == "swoosh_gentle":
+        # 0.50s velvety low-mid swoosh
+        return _synth_filtered_whoosh(dur=0.50, f_low=140.0, f_high=560.0, cutoff_min=0.03, cutoff_max=0.18, seed=303, sample_rate=sample_rate)
+
+    elif sfx_id == "impact_subtle_cinematic":
+        # 0.78s controlled warm sub-boom + soft air tail (no clipping)
+        dur = 0.78
+        n = int(dur * sample_rate)
+        rng = random.Random(404)
+        lp = 0.0
+        raw: list[float] = []
+        for i in range(n):
+            t = i / sample_rate
+            u = t / dur
+            attack = min(1.0, t / 0.015)
+            decay = math.exp(-5.2 * t)
+            fade_out = 1.0 if u < 0.85 else 0.5 * (1.0 + math.cos(math.pi * (u - 0.85) / 0.15))
+            freq = 92.0 * math.exp(-4.5 * t) + 42.0
+            body = math.sin(2.0 * math.pi * freq * t) * 0.78 + math.sin(4.0 * math.pi * freq * t) * 0.14
+            lp = lp + 0.05 * ((rng.random() * 2.0 - 1.0) - lp)
+            raw.append((body + lp * 0.25) * attack * decay * fade_out)
+        return _normalize_headroom(raw, target_peak=0.70)
+
+    elif sfx_id == "transition_luxury":
+        # 0.68s silky harmonic fifth chord swell + filtered air
+        dur = 0.68
+        n = int(dur * sample_rate)
+        rng = random.Random(505)
+        lp = 0.0
+        raw = []
+        for i in range(n):
+            t = i / sample_rate
+            u = t / dur
+            env = math.sin(math.pi * u) ** 1.7
+            lp = lp + 0.08 * ((rng.random() * 2.0 - 1.0) - lp)
+            harm = (
+                0.45 * math.sin(2.0 * math.pi * 220.0 * t)
+                + 0.30 * math.sin(2.0 * math.pi * 330.0 * t)
+                + 0.18 * math.sin(2.0 * math.pi * 440.0 * t)
+            )
+            raw.append((harm * 0.55 + lp * 0.45) * env)
+        return _normalize_headroom(raw, target_peak=0.68)
+
+    elif sfx_id == "sweep_ambient":
+        # 0.88s atmospheric slow sweep
+        return _synth_filtered_whoosh(dur=0.88, f_low=95.0, f_high=340.0, cutoff_min=0.015, cutoff_max=0.09, seed=606, sample_rate=sample_rate)
+
+    elif sfx_id == "whoosh_reverse_soft":
+        # 0.58s reverse suction swell peaking near the end with smooth 20ms tail
+        dur = 0.58
+        n = int(dur * sample_rate)
+        rng = random.Random(707)
+        lp = 0.0
+        raw = []
+        for i in range(n):
+            t = i / sample_rate
+            u = t / dur
+            swell = (u ** 2.4) if u < 0.92 else max(0.0, 0.5 * (1.0 + math.cos(math.pi * (u - 0.92) / 0.08)))
+            alpha = 0.02 + 0.16 * (u ** 1.8)
+            lp = lp + alpha * ((rng.random() * 2.0 - 1.0) - lp)
+            tone = math.sin(2.0 * math.pi * (130.0 + 380.0 * (u ** 1.5)) * t)
+            raw.append((lp * 0.72 + tone * 0.28) * swell)
+        return _normalize_headroom(raw, target_peak=0.70)
+
+    elif sfx_id == "rise_airy_light":
+        # 0.72s delicate airy rise
+        dur = 0.72
+        n = int(dur * sample_rate)
+        rng = random.Random(808)
+        lp = 0.0
+        raw = []
+        for i in range(n):
+            t = i / sample_rate
+            u = t / dur
+            env = (u ** 1.8) * (1.0 if u < 0.90 else 0.5 * (1.0 + math.cos(math.pi * (u - 0.90) / 0.10)))
+            lp = lp + (0.04 + 0.18 * u) * ((rng.random() * 2.0 - 1.0) - lp)
+            freq = 180.0 * math.exp(1.25 * u)
+            tone = 0.55 * math.sin(2.0 * math.pi * freq * t) + 0.25 * math.sin(4.0 * math.pi * freq * t)
+            raw.append((lp * 0.50 + tone * 0.50) * env)
+        return _normalize_headroom(raw, target_peak=0.68)
+
+    elif sfx_id == "swipe_documentary_clean":
+        # 0.36s crisp editorial documentary swipe
+        return _synth_filtered_whoosh(dur=0.36, f_low=220.0, f_high=780.0, cutoff_min=0.05, cutoff_max=0.22, seed=909, sample_rate=sample_rate)
+
+    elif sfx_id == "pop_minimal_soft":
+        # 0.28s gentle organic soft pop
+        dur = 0.28
+        n = int(dur * sample_rate)
+        raw = []
+        for i in range(n):
+            t = i / sample_rate
+            u = t / dur
+            attack = min(1.0, t / 0.008)
+            decay = math.exp(-16.0 * t)
+            fade = 1.0 if u < 0.85 else 0.5 * (1.0 + math.cos(math.pi * (u - 0.85) / 0.15))
+            freq = 240.0 * math.exp(-9.0 * t) + 75.0
+            raw.append(math.sin(2.0 * math.pi * freq * t) * attack * decay * fade)
+        return _normalize_headroom(raw, target_peak=0.68)
+
     else:
         # Generic subtle whoosh fallback
         dur = 0.35
@@ -180,6 +348,44 @@ def synthesize_sfx_audio(sfx_id: str, sample_rate: int = DEFAULT_SAMPLE_RATE) ->
             samples.append(max(-32767, min(32767, val)))
 
     return samples
+
+
+def _normalize_headroom(raw: list[float], target_peak: float = 0.70) -> list[int]:
+    """Peak-normalize float samples to -3.1 dBFS headroom with click-free edge fades."""
+    if not raw:
+        return []
+    peak = max(abs(x) for x in raw)
+    scale = (target_peak * 32767.0) / peak if peak > 1e-9 else 0.0
+    return [max(-32767, min(32767, int(round(x * scale)))) for x in raw]
+
+
+def _synth_filtered_whoosh(
+    dur: float,
+    f_low: float,
+    f_high: float,
+    cutoff_min: float,
+    cutoff_max: float,
+    seed: int,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> list[int]:
+    """Synthesize smooth, non-harsh swept filtered air + warm sine whoosh."""
+    n = int(dur * sample_rate)
+    rng = random.Random(seed)
+    lp1 = 0.0
+    lp2 = 0.0
+    raw: list[float] = []
+    for i in range(n):
+        t = i / sample_rate
+        u = t / dur
+        env = math.sin(math.pi * u) ** 1.8
+        alpha = cutoff_min + (cutoff_max - cutoff_min) * math.sin(math.pi * u)
+        white = rng.random() * 2.0 - 1.0
+        lp1 = lp1 + alpha * (white - lp1)
+        lp2 = lp2 + alpha * (lp1 - lp2)
+        freq = f_low + (f_high - f_low) * math.sin(math.pi * u)
+        tone = math.sin(2.0 * math.pi * freq * t)
+        raw.append((lp2 * 0.72 + tone * 0.28) * env)
+    return _normalize_headroom(raw, target_peak=0.70)
 
 
 def write_wav_file(path: Path, samples: list[int], sample_rate: int = DEFAULT_SAMPLE_RATE) -> Path:
@@ -476,3 +682,84 @@ class SFXManager:
             return voiceover_path
 
         return output_path
+
+
+SUPPORTED_SFX_EXTENSIONS = (".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac")
+
+
+def validate_sfx_file(path: Path | str) -> tuple[bool, str]:
+    """
+    Validate whether an audio file exists, is non-empty, uses a supported format,
+    and (for .wav) has a readable PCM/RIFF header.
+    """
+    if not path:
+        return False, "No audio file path specified."
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return False, f"Sound effect file not found: {p.name}"
+        if p.suffix.lower() not in SUPPORTED_SFX_EXTENSIONS:
+            return False, f"Unsupported audio format '{p.suffix}'. Supported: {', '.join(SUPPORTED_SFX_EXTENSIONS)}"
+        if p.stat().st_size < 44:
+            return False, f"Sound effect file is empty or truncated: {p.name}"
+        if p.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(p), "rb") as wf:
+                    if wf.getnframes() <= 0 or wf.getframerate() <= 0:
+                        return False, f"Corrupted WAV file (0 audio frames): {p.name}"
+            except Exception as exc:
+                return False, f"Corrupted or unreadable WAV file '{p.name}': {exc}"
+        return True, ""
+    except Exception as exc:
+        return False, f"Invalid audio file path: {exc}"
+
+
+def get_sfx_duration_sec(path: Path | str) -> float:
+    """Return audio duration in seconds cleanly without invoking Whisper/Gemini/transcoding."""
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return 0.0
+        if p.suffix.lower() == ".wav":
+            with wave.open(str(p), "rb") as wf:
+                rate = wf.getframerate()
+                if rate > 0:
+                    return round(wf.getnframes() / float(rate), 3)
+        from core.ffmpeg_wrapper import probe_media
+        info = probe_media(p)
+        return round(float(getattr(info, "duration", 0.0)), 3)
+    except Exception:
+        return 0.0
+
+
+def get_sfx_waveform_peaks(path: Path | str, num_bars: int = 44) -> list[float]:
+    """
+    Extract normalized [0.05..1.0] waveform envelope bars from a WAV file for UI display.
+    Falls back to a smooth symmetric envelope for compressed audio formats.
+    """
+    num_bars = max(8, int(num_bars))
+    try:
+        p = Path(path)
+        if p.is_file() and p.suffix.lower() == ".wav":
+            with wave.open(str(p), "rb") as wf:
+                n_frames = wf.getnframes()
+                sampwidth = wf.getsampwidth()
+                n_ch = max(1, wf.getnchannels())
+                raw = wf.readframes(n_frames)
+            if sampwidth == 2 and n_frames > 0:
+                total_samples = len(raw) // 2
+                vals = struct.unpack(f"<{total_samples}h", raw)
+                if n_ch > 1:
+                    vals = vals[::n_ch]
+                step = max(1, len(vals) // num_bars)
+                peaks: list[float] = []
+                for b in range(num_bars):
+                    chunk = vals[b * step:(b + 1) * step]
+                    pk = max((abs(v) for v in chunk), default=0) / 32767.0
+                    peaks.append(pk)
+                m = max(peaks) if peaks else 1.0
+                if m > 1e-6:
+                    return [max(0.08, min(1.0, pk / m)) for pk in peaks]
+    except Exception:
+        pass
+    return [max(0.12, math.sin(math.pi * (i + 0.5) / num_bars)) for i in range(num_bars)]

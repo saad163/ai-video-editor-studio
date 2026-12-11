@@ -43,6 +43,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QFrame,
     QSizePolicy,
+    QComboBox,
+    QTabWidget,
 )
 
 from services.interview_scanner import InterviewSegment, format_timestamp_mmss
@@ -625,6 +627,179 @@ class VideoPreviewCanvas(QWidget):
         p.end()
 
 
+class TrimTimelineWidget(QWidget):
+    """
+    Interactive temporal trimming timeline displaying surrounding source footage,
+    original detected bounds, draggable left/right trim handles, and a scrubbable playhead.
+    """
+
+    trimChanged = Signal(float, float)   # (new_trim_start_sec, new_trim_end_sec)
+    seekRequested = Signal(float)        # target_source_sec
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(44)
+        self.setMinimumWidth(240)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+        self._source_duration: float = 120.0
+        self._view_start: float = 0.0
+        self._view_end: float = 60.0
+        self._orig_start: float = 10.0
+        self._orig_end: float = 25.0
+        self._trim_start: float = 10.0
+        self._trim_end: float = 25.0
+        self._playhead_sec: float = 10.0
+        self._zoom: float = 1.0
+        self._drag_mode: Optional[str] = None  # "left", "right", "playhead"
+
+    def set_clip_state(
+        self,
+        source_duration: float,
+        orig_start: float,
+        orig_end: float,
+        trim_start: float,
+        trim_end: float,
+        playhead_sec: Optional[float] = None,
+    ) -> None:
+        self._source_duration = max(1.0, float(source_duration))
+        self._orig_start = max(0.0, float(orig_start))
+        self._orig_end = min(self._source_duration, max(self._orig_start + 0.5, float(orig_end)))
+        self._trim_start = max(0.0, min(self._source_duration - 0.2, float(trim_start)))
+        self._trim_end = max(self._trim_start + 0.2, min(self._source_duration, float(trim_end)))
+        if playhead_sec is not None:
+            self._playhead_sec = max(0.0, min(self._source_duration, float(playhead_sec)))
+        self._recompute_view_window()
+        self.update()
+
+    def set_zoom(self, zoom: float) -> None:
+        self._zoom = max(1.0, min(8.0, float(zoom)))
+        self._recompute_view_window()
+        self.update()
+
+    def set_playhead(self, sec: float) -> None:
+        self._playhead_sec = max(0.0, min(self._source_duration, float(sec)))
+        self.update()
+
+    def _recompute_view_window(self) -> None:
+        center = 0.5 * (self._trim_start + self._trim_end)
+        base_span = max(20.0, (self._orig_end - self._orig_start) * 2.4, (self._trim_end - self._trim_start) * 1.8)
+        span = max(4.0, base_span / self._zoom)
+        half = span * 0.5
+        v_start = max(0.0, center - half)
+        v_end = min(self._source_duration, v_start + span)
+        if (v_end - v_start) < span and v_start > 0.0:
+            v_start = max(0.0, v_end - span)
+        if v_end <= v_start:
+            v_end = min(self._source_duration, v_start + 1.0)
+        self._view_start = v_start
+        self._view_end = v_end
+
+    def _sec_to_x(self, sec: float) -> float:
+        pad = 10.0
+        usable = max(1.0, self.width() - 2.0 * pad)
+        span = max(0.01, self._view_end - self._view_start)
+        return pad + ((sec - self._view_start) / span) * usable
+
+    def _x_to_sec(self, x: float) -> float:
+        pad = 10.0
+        usable = max(1.0, self.width() - 2.0 * pad)
+        span = max(0.01, self._view_end - self._view_start)
+        ratio = max(0.0, min(1.0, (x - pad) / usable))
+        return round(self._view_start + ratio * span, 3)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+
+        # Background track
+        p.fillRect(0, 0, w, h, QColor(14, 14, 20))
+        track_rect = QRect(10, 12, max(10, w - 20), 22)
+        p.fillRect(track_rect, QColor(28, 28, 38))
+        p.setPen(QPen(QColor(55, 58, 72), 1))
+        p.drawRoundedRect(track_rect, 4, 4)
+
+        # Original detected range subtle marker
+        ox1 = int(self._sec_to_x(self._orig_start))
+        ox2 = int(self._sec_to_x(self._orig_end))
+        p.setPen(QPen(QColor(148, 163, 184, 120), 1, Qt.DashLine))
+        p.drawLine(ox1, 8, ox1, 36)
+        p.drawLine(ox2, 8, ox2, 36)
+
+        # Active trimmed range
+        tx1 = int(self._sec_to_x(self._trim_start))
+        tx2 = int(max(tx1 + 4, self._sec_to_x(self._trim_end)))
+        sel_rect = QRect(tx1, 12, max(4, tx2 - tx1), 22)
+        p.fillRect(sel_rect, QColor(249, 115, 22, 85))
+        p.setPen(QPen(QColor(249, 115, 22), 1.5))
+        p.drawRect(sel_rect)
+
+        # Draggable Left & Right Trim Handles
+        for hx in (tx1, tx2):
+            handle_rect = QRect(hx - 4, 9, 8, 28)
+            p.fillRect(handle_rect, QColor(249, 115, 22))
+            p.setPen(QPen(QColor(255, 255, 255, 200), 1))
+            p.drawRoundedRect(handle_rect, 2, 2)
+
+        # Playhead indicator
+        px = int(self._sec_to_x(self._playhead_sec))
+        p.setPen(QPen(QColor(56, 189, 248), 2))
+        p.drawLine(px, 4, px, h - 2)
+        p.setBrush(QBrush(QColor(56, 189, 248)))
+        p.setPen(Qt.NoPen)
+        p.drawPolygon([QPoint(px - 5, 4), QPoint(px + 5, 4), QPoint(px, 11)])
+        p.end()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.LeftButton:
+            return
+        x = float(event.position().x())
+        tx1 = self._sec_to_x(self._trim_start)
+        tx2 = self._sec_to_x(self._trim_end)
+        if abs(x - tx1) <= 9.0:
+            self._drag_mode = "left"
+        elif abs(x - tx2) <= 9.0:
+            self._drag_mode = "right"
+        else:
+            self._drag_mode = "playhead"
+            sec = max(self._trim_start, min(self._trim_end, self._x_to_sec(x)))
+            self._playhead_sec = sec
+            self.seekRequested.emit(sec)
+            self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        x = float(event.position().x())
+        if self._drag_mode is None:
+            tx1 = self._sec_to_x(self._trim_start)
+            tx2 = self._sec_to_x(self._trim_end)
+            if abs(x - tx1) <= 9.0 or abs(x - tx2) <= 9.0:
+                self.setCursor(Qt.SizeHorCursor)
+            else:
+                self.setCursor(Qt.PointingHandCursor)
+            return
+
+        sec = self._x_to_sec(x)
+        if self._drag_mode == "left":
+            new_start = max(0.0, min(self._trim_end - 0.5, sec))
+            self._trim_start = round(new_start, 3)
+            self.trimChanged.emit(self._trim_start, self._trim_end)
+        elif self._drag_mode == "right":
+            new_end = min(self._source_duration, max(self._trim_start + 0.5, sec))
+            self._trim_end = round(new_end, 3)
+            self.trimChanged.emit(self._trim_start, self._trim_end)
+        elif self._drag_mode == "playhead":
+            p_sec = max(self._trim_start, min(self._trim_end, sec))
+            self._playhead_sec = p_sec
+            self.seekRequested.emit(p_sec)
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_mode = None
+        self.setCursor(Qt.PointingHandCursor)
+
+
 class VideoPreviewCropContainer(QFrame):
     """Container holding VideoPreviewCanvas and CropOverlayWidget stacked together."""
     def __init__(self, video_widget: VideoPreviewCanvas, overlay: CropOverlayWidget, parent=None):
@@ -687,6 +862,9 @@ class _RowControls:
         self.crop_bottom = max(0, int(crop_bottom))
         self.crop_left = max(0, int(crop_left))
         self.crop_right = max(0, int(crop_right))
+        self.orig_start_sec = float(segment.start_sec)
+        self.orig_end_sec = float(segment.end_sec)
+        self.extension_warning: str = ""
 
 
 class InterviewSelectorDialog(QDialog):
@@ -711,6 +889,7 @@ class InterviewSelectorDialog(QDialog):
         self._rows: list[_RowControls] = []
         self._active_preview_row_idx: Optional[int] = None
         self._source_dims: Optional[tuple[int, int]] = None
+        self._source_duration: float = max([float(getattr(s, "end_sec", 0.0)) for s in self.segments], default=120.0) + 30.0
 
         # Map previously confirmed clips by segment_id for pre-populating state
         self._prev_confirmed_map: dict[int, TrimmedInterviewClip] = {}
@@ -1161,10 +1340,139 @@ class InterviewSelectorDialog(QDialog):
 
         right_layout.addWidget(transport_dock, stretch=0)
 
-        # ── 4-Side Screen Area / Crop Margins Controls ────────────────────────
+        # ── Interactive Temporal Trimming Timeline ────────────────────────────
+        self.trim_timeline = TrimTimelineWidget(self)
+        self.trim_timeline.trimChanged.connect(self._on_trim_timeline_changed)
+        self.trim_timeline.seekRequested.connect(self._on_trim_timeline_seek)
+        right_layout.addWidget(self.trim_timeline, stretch=0)
+
+        # ── Tabbed Lower Studio: Tab 0 = Manual Trim, Tab 1 = Screen Crop ────
+        self.right_tabs = QTabWidget()
+        self.right_tabs.setFixedHeight(225)
+        self.right_tabs.setStyleSheet("""
+            QTabWidget::pane {
+                background-color: #16161D;
+                border: 1px solid #27272A;
+                border-radius: 6px;
+            }
+            QTabBar::tab {
+                background-color: #141419;
+                color: #94A3B8;
+                border: 1px solid #27272A;
+                padding: 5px 12px;
+                font-size: 11px;
+                font-weight: 700;
+                border-top-left-radius: 5px;
+                border-top-right-radius: 5px;
+            }
+            QTabBar::tab:selected {
+                background-color: #1E293B;
+                color: #F97316;
+                border-bottom-color: #1E293B;
+            }
+        """)
+
+        # Tab 0: Manual Video Trimming Studio
+        trim_tab = QWidget()
+        trim_layout = QVBoxLayout(trim_tab)
+        trim_layout.setContentsMargins(10, 8, 10, 8)
+        trim_layout.setSpacing(6)
+
+        trim_hdr = QHBoxLayout()
+        lbl_trim_hdr = QLabel("⏱ Precision Temporal Trim (Source Bounds)")
+        lbl_trim_hdr.setStyleSheet("font-size: 11px; font-weight: 700; color: #F97316;")
+        lbl_zoom = QLabel("Zoom:")
+        lbl_zoom.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        self.combo_trim_zoom = QComboBox()
+        self.combo_trim_zoom.addItem("1x", 1.0)
+        self.combo_trim_zoom.addItem("2x", 2.0)
+        self.combo_trim_zoom.addItem("4x", 4.0)
+        self.combo_trim_zoom.setFixedWidth(58)
+        self.combo_trim_zoom.currentIndexChanged.connect(
+            lambda: self.trim_timeline.set_zoom(float(self.combo_trim_zoom.currentData() or 1.0))
+        )
+        trim_hdr.addWidget(lbl_trim_hdr)
+        trim_hdr.addStretch()
+        trim_hdr.addWidget(lbl_zoom)
+        trim_hdr.addWidget(self.combo_trim_zoom)
+        trim_layout.addLayout(trim_hdr)
+
+        trim_grid = QGridLayout()
+        trim_grid.setHorizontalSpacing(8)
+        trim_grid.setVerticalSpacing(4)
+
+        self.spin_trim_start = QDoubleSpinBox()
+        self.spin_trim_start.setDecimals(3)
+        self.spin_trim_start.setSingleStep(0.1)
+        self.spin_trim_start.setRange(0.0, 99999.0)
+        self.spin_trim_start.setSuffix(" s")
+        self.spin_trim_start.valueChanged.connect(self._on_trim_spin_changed)
+
+        self.spin_trim_end = QDoubleSpinBox()
+        self.spin_trim_end.setDecimals(3)
+        self.spin_trim_end.setSingleStep(0.1)
+        self.spin_trim_end.setRange(0.0, 99999.0)
+        self.spin_trim_end.setSuffix(" s")
+        self.spin_trim_end.valueChanged.connect(self._on_trim_spin_changed)
+
+        self.spin_trim_dur = QDoubleSpinBox()
+        self.spin_trim_dur.setDecimals(3)
+        self.spin_trim_dur.setSingleStep(0.1)
+        self.spin_trim_dur.setRange(0.5, 99999.0)
+        self.spin_trim_dur.setSuffix(" s")
+        self.spin_trim_dur.valueChanged.connect(self._on_trim_duration_changed)
+
+        trim_grid.addWidget(QLabel("Start:"), 0, 0)
+        trim_grid.addWidget(self.spin_trim_start, 0, 1)
+        trim_grid.addWidget(QLabel("End:"), 0, 2)
+        trim_grid.addWidget(self.spin_trim_end, 0, 3)
+        trim_grid.addWidget(QLabel("Duration:"), 0, 4)
+        trim_grid.addWidget(self.spin_trim_dur, 0, 5)
+        trim_layout.addLayout(trim_grid)
+
+        playhead_btns = QHBoxLayout()
+        playhead_btns.setSpacing(6)
+        self.btn_set_start_playhead = QPushButton("Set Start at Playhead")
+        self.btn_set_start_playhead.setObjectName("presetButton")
+        self.btn_set_start_playhead.setFixedHeight(26)
+        self.btn_set_start_playhead.clicked.connect(self._set_trim_start_at_playhead)
+
+        self.btn_set_end_playhead = QPushButton("Set End at Playhead")
+        self.btn_set_end_playhead.setObjectName("presetButton")
+        self.btn_set_end_playhead.setFixedHeight(26)
+        self.btn_set_end_playhead.clicked.connect(self._set_trim_end_at_playhead)
+
+        self.btn_preview_trimmed = QPushButton("▶ Preview Trimmed")
+        self.btn_preview_trimmed.setObjectName("presetButton")
+        self.btn_preview_trimmed.setFixedHeight(26)
+        self.btn_preview_trimmed.clicked.connect(self._preview_trimmed_clip)
+
+        playhead_btns.addWidget(self.btn_set_start_playhead)
+        playhead_btns.addWidget(self.btn_set_end_playhead)
+        playhead_btns.addWidget(self.btn_preview_trimmed)
+        trim_layout.addLayout(playhead_btns)
+
+        trim_actions = QHBoxLayout()
+        trim_actions.setSpacing(6)
+        self.btn_apply_trim = QPushButton("✓ Apply Trim")
+        self.btn_apply_trim.setObjectName("primaryButton")
+        self.btn_apply_trim.setFixedHeight(26)
+        self.btn_apply_trim.clicked.connect(self._apply_trim_changes)
+
+        self.btn_reset_trim = QPushButton("↺ Reset Original Trim")
+        self.btn_reset_trim.setObjectName("secondaryButton")
+        self.btn_reset_trim.setFixedHeight(26)
+        self.btn_reset_trim.clicked.connect(self._reset_original_trim)
+
+        trim_actions.addWidget(self.btn_apply_trim)
+        trim_actions.addStretch()
+        trim_actions.addWidget(self.btn_reset_trim)
+        trim_layout.addLayout(trim_actions)
+        self.right_tabs.addTab(trim_tab, "⏱ Manual Trim")
+
+        # ── 4-Side Screen Area / Crop Margins Controls (Tab 1) ────────────────
         crop_box = QFrame()
         crop_box.setObjectName("cropBox")
-        crop_box.setFixedHeight(210)
         crop_layout = QVBoxLayout(crop_box)
         crop_layout.setContentsMargins(10, 8, 10, 8)
         crop_layout.setSpacing(6)
@@ -1307,7 +1615,8 @@ class InterviewSelectorDialog(QDialog):
         btn_row.addWidget(self.btn_reset_crop)
         crop_layout.addLayout(btn_row)
 
-        right_layout.addWidget(crop_box, stretch=0)
+        self.right_tabs.addTab(crop_box, "✂ Screen Crop")
+        right_layout.addWidget(self.right_tabs, stretch=0)
 
         self.splitter.addWidget(right_pane)
         self.splitter.setStretchFactor(0, 3)
@@ -1419,11 +1728,11 @@ class InterviewSelectorDialog(QDialog):
 
             spin_start = QDoubleSpinBox()
             spin_start.setRange(0.0, 99999.0)
-            spin_start.setDecimals(1)
-            spin_start.setSingleStep(0.5)
+            spin_start.setDecimals(3)
+            spin_start.setSingleStep(0.1)
             spin_start.setValue(init_start)
             spin_start.setSuffix(" s")
-            spin_start.setFixedWidth(108)
+            spin_start.setFixedWidth(114)
 
             lbl_start_time = QLabel(f"⏱ {format_seconds_to_mmss(init_start, show_decimals=True)}")
             lbl_start_time.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1447,11 +1756,11 @@ class InterviewSelectorDialog(QDialog):
 
             spin_end = QDoubleSpinBox()
             spin_end.setRange(0.0, 99999.0)
-            spin_end.setDecimals(1)
-            spin_end.setSingleStep(0.5)
+            spin_end.setDecimals(3)
+            spin_end.setSingleStep(0.1)
             spin_end.setValue(init_end)
             spin_end.setSuffix(" s")
-            spin_end.setFixedWidth(108)
+            spin_end.setFixedWidth(114)
 
             lbl_end_time = QLabel(f"⏱ {format_seconds_to_mmss(init_end, show_decimals=True)}")
             lbl_end_time.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1572,6 +1881,8 @@ class InterviewSelectorDialog(QDialog):
                     w = info.width if info.width > 0 else 1920
                     h = info.height if info.height > 0 else 1080
                     self._source_dims = (w, h)
+                    if getattr(info, "duration", 0.0) > 0:
+                        self._source_duration = float(info.duration)
                 except Exception:
                     self._source_dims = (1920, 1080)
 
@@ -1594,8 +1905,9 @@ class InterviewSelectorDialog(QDialog):
             self._source_dims = (1920, 1080)
             self.crop_overlay.set_source_dimensions(1920, 1080)
 
-        # Sync 4-side crop controls with row values
+        # Sync 4-side crop controls & Precision Trim Studio with row values
         self._sync_crop_controls(row.crop_top, row.crop_bottom, row.crop_left, row.crop_right)
+        self._sync_trim_studio_from_row(row, playhead_sec=start_s)
 
         # Reset seek slider position
         self.slider_seek.blockSignals(True)
@@ -1793,10 +2105,201 @@ class InterviewSelectorDialog(QDialog):
         self.slider_seek.blockSignals(True)
         self.slider_seek.setValue(val)
         self.slider_seek.blockSignals(False)
+        if hasattr(self, "trim_timeline"):
+            self.trim_timeline.set_playhead(pos_ms / 1000.0)
 
         cur_sec = rel_pos / 1000.0
         dur_sec = dur_ms / 1000.0
         self.lbl_player_time.setText(f"{format_seconds_to_mmss(cur_sec, True)} / {format_seconds_to_mmss(dur_sec, True)}")
+
+    def _sync_trim_studio_from_row(self, row: _RowControls, playhead_sec: Optional[float] = None) -> None:
+        """Synchronize TrimTimelineWidget and trim spinboxes from a table row."""
+        s = float(row.spin_start.value())
+        e = float(row.spin_end.value())
+        dur = max(0.0, e - s)
+        max_dur = max(self._source_duration, e)
+        self._source_duration = max_dur
+
+        for w in (self.spin_trim_start, self.spin_trim_end, self.spin_trim_dur):
+            w.blockSignals(True)
+        self.spin_trim_start.setRange(0.0, max_dur)
+        self.spin_trim_end.setRange(0.0, max_dur)
+        self.spin_trim_dur.setRange(0.5, max_dur)
+        self.spin_trim_start.setValue(s)
+        self.spin_trim_end.setValue(e)
+        self.spin_trim_dur.setValue(max(0.5, dur))
+        for w in (self.spin_trim_start, self.spin_trim_end, self.spin_trim_dur):
+            w.blockSignals(False)
+
+        self.trim_timeline.set_clip_state(
+            source_duration=max_dur,
+            orig_start=row.orig_start_sec,
+            orig_end=row.orig_end_sec,
+            trim_start=s,
+            trim_end=e,
+            playhead_sec=playhead_sec,
+        )
+
+    def _apply_trim_values_to_active_row(self, new_start: float, new_end: float, validate_ext: bool = False) -> None:
+        """Apply (new_start, new_end) to the active row, sync UI, preview, and validate."""
+        if self._active_preview_row_idx is None or self._active_preview_row_idx >= len(self._rows):
+            return
+        row = self._rows[self._active_preview_row_idx]
+        s = round(max(0.0, min(self._source_duration - 0.5, float(new_start))), 3)
+        e = round(min(self._source_duration, max(s + 0.5, float(new_end))), 3)
+
+        row.spin_start.blockSignals(True)
+        row.spin_end.blockSignals(True)
+        row.spin_start.setValue(s)
+        row.spin_end.setValue(e)
+        row.spin_start.blockSignals(False)
+        row.spin_end.blockSignals(False)
+
+        self._sync_trim_studio_from_row(row)
+        if validate_ext:
+            self._validate_trim_extension(row, s, e)
+        self._on_row_value_changed()
+
+        # Keep player clamped inside new trim bounds
+        start_ms = int(s * 1000)
+        end_ms = int(e * 1000)
+        cur_ms = self._player.position()
+        if cur_ms < start_ms or cur_ms > end_ms:
+            self._player.setPosition(start_ms)
+        dur_s = max(0.0, e - s)
+        self.lbl_player_time.setText(
+            f"{format_seconds_to_mmss(max(0.0, (self._player.position() - start_ms) / 1000.0), True)} / "
+            f"{format_seconds_to_mmss(dur_s, True)}"
+        )
+
+    def _on_trim_timeline_changed(self, new_start: float, new_end: float) -> None:
+        self._apply_trim_values_to_active_row(new_start, new_end, validate_ext=False)
+
+    def _on_trim_timeline_seek(self, target_sec: float) -> None:
+        self._player.setPosition(int(max(0.0, target_sec) * 1000))
+
+    def _on_trim_spin_changed(self) -> None:
+        s = self.spin_trim_start.value()
+        e = self.spin_trim_end.value()
+        if e <= s + 0.5:
+            e = min(self._source_duration, s + 0.5)
+        self._apply_trim_values_to_active_row(s, e, validate_ext=True)
+
+    def _on_trim_duration_changed(self) -> None:
+        s = self.spin_trim_start.value()
+        d = max(0.5, self.spin_trim_dur.value())
+        e = min(self._source_duration, s + d)
+        self._apply_trim_values_to_active_row(s, e, validate_ext=True)
+
+    def _set_trim_start_at_playhead(self) -> None:
+        if self._active_preview_row_idx is None or self._active_preview_row_idx >= len(self._rows):
+            return
+        pos_s = round(self._player.position() / 1000.0, 3)
+        end_s = self.spin_trim_end.value()
+        if pos_s < end_s - 0.5:
+            self._apply_trim_values_to_active_row(pos_s, end_s, validate_ext=True)
+
+    def _set_trim_end_at_playhead(self) -> None:
+        if self._active_preview_row_idx is None or self._active_preview_row_idx >= len(self._rows):
+            return
+        pos_s = round(self._player.position() / 1000.0, 3)
+        start_s = self.spin_trim_start.value()
+        if pos_s > start_s + 0.5:
+            self._apply_trim_values_to_active_row(start_s, pos_s, validate_ext=True)
+
+    def _preview_trimmed_clip(self) -> None:
+        if self._active_preview_row_idx is None or self._active_preview_row_idx >= len(self._rows):
+            return
+        start_ms = int(self.spin_trim_start.value() * 1000)
+        self._player.setPosition(start_ms)
+        self._player.play()
+        self.btn_play_pause.setText("⏸ Pause")
+
+    def _apply_trim_changes(self) -> None:
+        if self._active_preview_row_idx is None or self._active_preview_row_idx >= len(self._rows):
+            return
+        row = self._rows[self._active_preview_row_idx]
+        self._apply_trim_values_to_active_row(
+            self.spin_trim_start.value(),
+            self.spin_trim_end.value(),
+            validate_ext=True,
+        )
+        self._update_summary_and_validation()
+        if row.extension_warning:
+            QMessageBox.warning(self, "Unsafe Clip Extension", row.extension_warning)
+
+    def _reset_original_trim(self) -> None:
+        if self._active_preview_row_idx is None or self._active_preview_row_idx >= len(self._rows):
+            return
+        row = self._rows[self._active_preview_row_idx]
+        row.extension_warning = ""
+        self._apply_trim_values_to_active_row(row.orig_start_sec, row.orig_end_sec, validate_ext=False)
+
+    def _validate_trim_extension(self, row: _RowControls, new_start: float, new_end: float) -> None:
+        """
+        Safely validate newly extended source intervals beyond (orig_start_sec, orig_end_sec)
+        without re-decoding the whole video or re-running Whisper/Gemini.
+        """
+        row.extension_warning = ""
+        vid_path = Path(self.source_video) if self.source_video else None
+        if not vid_path or not vid_path.is_file():
+            return
+
+        check_pts: list[float] = []
+        if new_start < row.orig_start_sec - 0.5:
+            check_pts.extend([new_start + 0.25, 0.5 * (new_start + row.orig_start_sec)])
+        if new_end > row.orig_end_sec + 0.5:
+            check_pts.extend([0.5 * (row.orig_end_sec + new_end), new_end - 0.25])
+        if not check_pts:
+            return
+
+        try:
+            from services.interview_scanner import extract_video_frame
+            from services.scene_detector import classify_discussion_frame, create_yunet_detector
+
+            det = create_yunet_detector(640, 360, score_threshold=0.55)
+            for ts in check_pts:
+                f1 = extract_video_frame(vid_path, ts)
+                f2 = extract_video_frame(vid_path, min(self._source_duration, ts + 0.18))
+                if f1 is not None:
+                    res = classify_discussion_frame(f1, f2, det=det)
+                    if not res.get("is_valid_discussion", False):
+                        cat = res.get("category", "BROLL")
+                        row.extension_warning = (
+                            f"Clip #{row.segment.segment_id} extension at {ts:.1f}s enters invalid footage "
+                            f"({cat}: {res.get('reason', 'non-interview')}). Please trim back inside verified discussion bounds."
+                        )
+                        return
+        except Exception as exc:
+            logger.debug("Extension validation skipped: %s", exc)
+
+    def check_source_duplicates(self) -> list[tuple[int, int]]:
+        """Level C validation: detect any active rows sharing duplicate/overlapping source intervals."""
+        active: list[tuple[int, float, float]] = []
+        for row in self._rows:
+            if not row.chk_include.isChecked():
+                continue
+            s = round(row.spin_start.value(), 2)
+            e = round(row.spin_end.value(), 2)
+            if e > s:
+                active.append((row.segment.segment_id, s, e))
+
+        dups: list[tuple[int, int]] = []
+        for i in range(len(active)):
+            id1, s1, e1 = active[i]
+            d1 = max(0.1, e1 - s1)
+            for j in range(i + 1, len(active)):
+                id2, s2, e2 = active[j]
+                d2 = max(0.1, e2 - s2)
+                if abs(s1 - s2) <= 0.75 and abs(e1 - e2) <= 0.75:
+                    dups.append((id1, id2))
+                elif (s2 >= s1 - 0.5 and e2 <= e1 + 0.5) or (s1 >= s2 - 0.5 and e1 <= e2 + 0.5):
+                    dups.append((id1, id2))
+                else:
+                    ov = min(e1, e2) - max(s1, s2)
+                    if ov > 0 and (ov / min(d1, d2)) >= 0.50:
+                        dups.append((id1, id2))
+        return dups
 
     def _on_row_value_changed(self) -> None:
         """Triggered whenever any checkbox, start, end, or target placement spinbox changes."""
@@ -1810,6 +2313,7 @@ class InterviewSelectorDialog(QDialog):
                 f"[{spk}] ⏱ {format_seconds_to_mmss(active_row.spin_start.value(), True)} → "
                 f"{format_seconds_to_mmss(active_row.spin_end.value(), True)} ({dur_s:.1f}s)"
             )
+            self._sync_trim_studio_from_row(active_row)
 
     def _update_summary_and_validation(self) -> None:
         selected_count = 0
@@ -1881,8 +2385,19 @@ class InterviewSelectorDialog(QDialog):
             f"✓ {selected_count} of {len(self._rows)} clips selected ({total_duration:.1f}s total)"
         )
 
+        src_dups = self.check_source_duplicates()
+        ext_warn = next((r.extension_warning for r in self._rows if r.chk_include.isChecked() and r.extension_warning), "")
         overlaps = self.check_target_overlaps()
-        if overlaps:
+        if src_dups:
+            pair_strs = [f"Clip #{c1} & Clip #{c2}" for c1, c2 in src_dups[:3]]
+            self.lbl_warning_text.setText(
+                f"Duplicate Source Footage Detected: {', '.join(pair_strs)}. Uncheck or adjust trim ranges."
+            )
+            self.card_warning.setVisible(True)
+        elif ext_warn:
+            self.lbl_warning_text.setText(ext_warn)
+            self.card_warning.setVisible(True)
+        elif overlaps:
             pair_strs = [f"Clip #{c1} & Clip #{c2}" for c1, c2 in overlaps[:3]]
             overlap_desc = ", ".join(pair_strs)
             self.lbl_warning_text.setText(
@@ -2013,6 +2528,23 @@ class InterviewSelectorDialog(QDialog):
                     "Please adjust the start and end values.",
                 )
                 return
+
+        src_dups = self.check_source_duplicates()
+        if src_dups:
+            pair_strs = [f"Clip #{c1} & Clip #{c2}" for c1, c2 in src_dups]
+            QMessageBox.warning(
+                self,
+                "Duplicate Source Footage",
+                "The following selected clips use duplicate or overlapping source footage:\n\n"
+                + "\n".join(pair_strs)
+                + "\n\nEach interview footage interval may be used only once per video.",
+            )
+            return
+
+        ext_warn = next((r.extension_warning for r in selected_rows if r.extension_warning), "")
+        if ext_warn:
+            QMessageBox.warning(self, "Unsafe Clip Extension", ext_warn)
+            return
 
         overlaps = self.check_target_overlaps()
         if overlaps:

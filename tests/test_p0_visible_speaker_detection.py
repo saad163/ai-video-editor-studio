@@ -182,7 +182,7 @@ def test_internal_broll_splits_into_clean_discussion_clips():
                 out[ts] = (f_host1, f_host2)
         return out
 
-    def fake_classify(f1, f2, det=None):
+    def fake_classify(f1, f2, det=None, **_kwargs):
         # Differentiate by bg_delta
         if abs(int(f2[0, 0, 0]) - int(f1[0, 0, 0])) > 10:
             return {"category": "PUBLIC_EVENT", "is_valid_discussion": False, "confidence": 0.1}
@@ -204,8 +204,8 @@ def test_internal_broll_splits_into_clean_discussion_clips():
 
 def test_v6_cache_version_invalidates_v5_and_older():
     """Verify v6_visible_speaker_multistage invalidates v5/v4/v3 cache entries."""
-    assert INTERVIEW_FILTER_VERSION == "v6_visible_speaker_multistage"
-    assert STRICT_FILTER_VERSION == "v6_visible_speaker_multistage"
+    assert INTERVIEW_FILTER_VERSION == "v8_dedup_asd_visible_speaker"
+    assert STRICT_FILTER_VERSION == "v8_dedup_asd_visible_speaker"
 
     vh = f"v6_inval_{uuid.uuid4().hex[:10]}"
     for old_ver in ("v3_strict_man_to_man", "v4_strict_man_to_man_dialogue", "v5_strict_twoperson_multistage"):

@@ -202,11 +202,12 @@ def test_sfx_catalog_has_6_curated_effects():
     """Verify the SFX catalog defines all 6 standard transition sound effects."""
     mgr = SFXManager()
     catalog = mgr.get_catalog()
-    assert len(catalog) == 6
+    assert len(catalog) == len(CURATED_SFX_CATALOG)
+    assert len(catalog) >= 16
 
     expected_ids = {"whoosh_fast", "whoosh_deep", "swish_clean", "glitch_digital", "riser_short", "pop_smooth"}
     catalog_ids = {item["id"] for item in catalog}
-    assert catalog_ids == expected_ids
+    assert expected_ids.issubset(catalog_ids)
 
 
 def test_sfx_fallback_synthesis_creates_valid_wav_files(tmp_path):
@@ -218,7 +219,7 @@ def test_sfx_fallback_synthesis_creates_valid_wav_files(tmp_path):
     mgr = SFXManager(sfx_dir=custom_sfx_dir)
     resolved = mgr.ensure_default_sfx_library()
 
-    assert len(resolved) == 6
+    assert len(resolved) == len(CURATED_SFX_CATALOG)
     for sfx_id, wav_path in resolved.items():
         assert wav_path.exists(), f"WAV file was not generated: {wav_path}"
         assert wav_path.stat().st_size > 1000
@@ -305,13 +306,13 @@ def test_studio_view_sfx_controls_state_and_config(qapp):
     """Verify StudioView UI provides checkboxes for all 6 SFX, select/clear all, and config export."""
     view = StudioView()
     assert hasattr(view, "_sfx_checkboxes")
-    assert len(view._sfx_checkboxes) == 6
+    assert len(view._sfx_checkboxes) == len(CURATED_SFX_CATALOG)
 
-    # Default state: all 6 are checked
-    assert len(view.get_selected_sfx_ids()) == 6
+    # Default state: all SFX are checked
+    assert len(view.get_selected_sfx_ids()) == len(CURATED_SFX_CATALOG)
     cfg = view.get_transition_sfx_config()
     assert cfg["enabled"] is True
-    assert len(cfg["selected_sfx"]) == 6
+    assert len(cfg["selected_sfx"]) == len(CURATED_SFX_CATALOG)
     assert abs(cfg["volume"] - 0.35) < 1e-4
 
     # Test Clear All
@@ -323,8 +324,8 @@ def test_studio_view_sfx_controls_state_and_config(qapp):
 
     # Test Select All
     view._select_all_sfx()
-    assert len(view.get_selected_sfx_ids()) == 6
-    assert view.lbl_sfx_badge.text() == "6 Active"
+    assert len(view.get_selected_sfx_ids()) == len(CURATED_SFX_CATALOG)
+    assert view.lbl_sfx_badge.text() == f"{len(CURATED_SFX_CATALOG)} Active"
 
     # Test Subset Selection (e.g., 2 sound effects)
     view.set_selected_sfx_ids(["whoosh_fast", "pop_smooth"])

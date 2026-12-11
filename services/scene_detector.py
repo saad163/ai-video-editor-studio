@@ -155,23 +155,13 @@ def classify_discussion_frame(
     frame_bgr: "cv2.typing.MatLike | np.ndarray",
     next_frame_bgr: Optional["cv2.typing.MatLike | np.ndarray"] = None,
     det: Any = None,
+    audio_rms: Optional[float] = None,
 ) -> dict[str, Any]:
     """
-    Multi-stage visual classification of a single frame (with optional +0.25s pair for motion):
-      Categories:
-        Valid discussion:
-          - TWO_PERSON_INTERVIEW
-          - SPLIT_SCREEN_INTERVIEW
-          - SINGLE_INTERVIEW_SPEAKER
-          - HOST_COMMENTARY
-          - HOST_WITH_ARTICLE
-          - HOST_WITH_SUPPORTING_MEDIA
-        Rejected:
-          - CROWD
-          - PUBLIC_EVENT
-          - BROLL
-          - STATIC_MEDIA
-          - UNKNOWN
+    Multi-stage Active Speaker & Scene Context classification of a frame (+0.15-0.25s pair):
+      Uses YuNet 5-point landmarks to compute landmark-stabilized mouth articulation
+      (`stab_mouth`, `stab_up`), rigid head translation (`head_shift`), background stability
+      (`bg_motion`), and optional audio speech activity (`audio_rms`).
     """
     eval_w, eval_h = 640, 360
     if frame_bgr is None or not hasattr(frame_bgr, "shape") or len(frame_bgr.shape) < 2:
@@ -180,6 +170,8 @@ def classify_discussion_frame(
             "is_valid_discussion": False,
             "confidence": 0.0,
             "bg_motion": 0.0,
+            "max_head_shift": 0.0,
+            "active_speaker_score": 0.0,
             "face_count": 0,
             "live_face_count": 0,
             "faces": [],
@@ -203,35 +195,71 @@ def classify_discussion_frame(
                             "conf": conf,
                             "area": float(fw * fh),
                             "center": (fx + fw // 2, fy + fh // 2),
+                            "nose": (float(row[8]), float(row[9])),
                             "face_motion": None,
                             "mouth_motion": None,
+                            "head_shift": 0.0,
                             "is_live": None,
                         })
         except Exception as exc:
             logger.debug("YuNet detect error: %s", exc)
 
-    # Compute background motion and per-face/mouth motion when pair frame is available
+    # Compute background motion and landmark-stabilized face/mouth motion when pair frame is available
     bg_motion = 0.0
+    max_head_shift = 0.0
     has_motion_pair = next_frame_bgr is not None and hasattr(next_frame_bgr, "shape")
     if has_motion_pair:
         small_next = cv2.resize(next_frame_bgr, (eval_w, eval_h))
-        diff = cv2.absdiff(
-            cv2.cvtColor(small, cv2.COLOR_BGR2GRAY),
-            cv2.cvtColor(small_next, cv2.COLOR_BGR2GRAY),
-        )
+        g1 = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        g2 = cv2.cvtColor(small_next, cv2.COLOR_BGR2GRAY)
+        diff = cv2.absdiff(g1, g2)
         bg_mask = np.ones((eval_h, eval_w), dtype=np.uint8)
+
+        yfaces2 = None
+        if det is not None:
+            try:
+                _, yfaces2 = det.detect(small_next)
+            except Exception:
+                yfaces2 = None
+
         for f in raw_faces:
             fx, fy, fw, fh = f["bbox"]
             x0, y0 = max(0, fx), max(0, fy)
             x1, y1 = min(eval_w, fx + fw), min(eval_h, fy + fh)
             if x1 > x0 and y1 > y0:
                 bg_mask[y0:y1, x0:x1] = 0
-                my0 = y0 + int((y1 - y0) * 0.55)
-                fm = float(np.mean(diff[y0:y1, x0:x1]))
-                mm = float(np.mean(diff[my0:y1, x0:x1])) if y1 > my0 else fm
+                nx1, ny1 = f["nose"]
+                dx, dy = 0.0, 0.0
+                shift = 0.0
+                if yfaces2 is not None and len(yfaces2) > 0 and (nx1 > 0 or ny1 > 0):
+                    best_r2 = min(
+                        yfaces2,
+                        key=lambda r2: (float(r2[8]) - nx1) ** 2 + (float(r2[9]) - ny1) ** 2,
+                    )
+                    dx, dy = float(best_r2[8]) - nx1, float(best_r2[9]) - ny1
+                    shift = float((dx * dx + dy * dy) ** 0.5)
+                    # Only apply landmark stabilization if match is plausible (< 45px)
+                    if shift <= 45.0:
+                        M = np.float32([[1.0, 0.0, -dx], [0.0, 1.0, -dy]])
+                        g2_stab = cv2.warpAffine(g2, M, (eval_w, eval_h))
+                        diff_face = cv2.absdiff(g1, g2_stab)
+                    else:
+                        diff_face = diff
+                else:
+                    diff_face = diff
+
+                uy0, uy1 = y0 + int(fh * 0.18), y0 + int(fh * 0.48)
+                my0, my1 = y0 + int(fh * 0.62), min(eval_h, y0 + int(fh * 0.94))
+                fm = float(np.mean(diff_face[y0:y1, x0:x1]))
+                um = float(np.mean(diff_face[uy0:uy1, x0:x1])) if uy1 > uy0 else fm
+                mm = float(np.mean(diff_face[my0:my1, x0:x1])) if my1 > my0 else fm
                 f["face_motion"] = fm
                 f["mouth_motion"] = mm
-                f["is_live"] = bool(fm >= 2.0 or mm >= 2.2)
+                f["upper_motion"] = um
+                f["head_shift"] = shift
+                max_head_shift = max(max_head_shift, shift)
+                # Active speaker / live mouth articulation check
+                f["is_live"] = bool((fm >= 2.0 or mm >= 2.2) and shift < 12.5)
         bg_motion = float(np.mean(diff[bg_mask > 0])) if np.any(bg_mask > 0) else 0.0
 
     # Partition faces by scale (on 360p height)
@@ -240,7 +268,6 @@ def classify_discussion_frame(
     small_faces = [f for f in raw_faces if f["bbox"][3] < 36]  # < 10% (crowd / article thumb)
     total_faces = len(raw_faces)
 
-    # Live-status helpers (if no motion pair, treat prominent studio faces as unverified-live unless crowd)
     if has_motion_pair:
         live_prominent = [f for f in prominent if f["is_live"]]
         live_medium = [f for f in medium if f["is_live"]]
@@ -252,76 +279,102 @@ def classify_discussion_frame(
 
     live_speakers = live_prominent + live_medium
     live_count = len(live_speakers)
+    best_mouth = max((float(f.get("mouth_motion") or 0.0) for f in live_speakers), default=0.0)
+    asd_score = round(min(1.0, best_mouth / 12.0), 3) if has_motion_pair else 0.75
 
-    # Rule 1: Reject Crowd (>= 4 faces total, or >= 3 faces when not steady studio split-screen)
+    # Rule 1: Reject Crowd (>= 4 faces total, unless 1 live prominent host + tiny static collage thumbnails)
     if total_faces >= 4:
-        # Exception: 1 large live host + tiny static article/collage thumbnails? Wait: if >= 4 faces
-        # and multiple small/medium moving faces, it's definitely a crowd.
-        if not (len(live_prominent) == 1 and bg_motion < 6.0 and all(not f.get("is_live", True) for f in medium + small_faces)):
+        if not (len(live_prominent) == 1 and bg_motion < 4.5 and all(not f.get("is_live", True) for f in medium + small_faces)):
             return {
                 "category": "CROWD",
                 "is_valid_discussion": False,
                 "confidence": 0.10,
                 "bg_motion": round(bg_motion, 2),
+                "max_head_shift": round(max_head_shift, 2),
+                "active_speaker_score": asd_score,
                 "face_count": total_faces,
                 "live_face_count": live_count,
                 "faces": raw_faces,
                 "reason": f"crowd_detected ({total_faces} faces)",
             }
 
-    # Rule 2: Reject Public Event / Walking / Camera Panning (high background motion >= 12.0)
-    if has_motion_pair and bg_motion >= 12.0:
+    # Rule 2: Reject Public Event / Handheld Camera / Crowd Movement (bg_motion >= 5.2)
+    # All genuine studio/commentary/split-screen shots exhibit steady backgrounds (bg_motion 1.0-4.6)
+    if has_motion_pair and bg_motion >= 5.2:
         return {
             "category": "PUBLIC_EVENT",
             "is_valid_discussion": False,
             "confidence": 0.12,
             "bg_motion": round(bg_motion, 2),
+            "max_head_shift": round(max_head_shift, 2),
+            "active_speaker_score": asd_score,
             "face_count": total_faces,
             "live_face_count": live_count,
             "faces": raw_faces,
-            "reason": f"high_background_motion ({bg_motion:.1f} >= 12.0)",
+            "reason": f"public_event_unstable_bg (bg={bg_motion:.1f} >= 5.2)",
         }
 
-    # Rule 3: Reject 3+ faces in unstable/public-event framing
+    # Rule 3: Reject Walking Footage (rapid whole-head translation + elevated background motion)
+    if has_motion_pair and max_head_shift >= 8.5 and bg_motion >= 3.8:
+        return {
+            "category": "WALKING_FOOTAGE",
+            "is_valid_discussion": False,
+            "confidence": 0.14,
+            "bg_motion": round(bg_motion, 2),
+            "max_head_shift": round(max_head_shift, 2),
+            "active_speaker_score": asd_score,
+            "face_count": total_faces,
+            "live_face_count": live_count,
+            "faces": raw_faces,
+            "reason": f"walking_subject_shift (shift={max_head_shift:.1f}, bg={bg_motion:.1f})",
+        }
+
+    # Rule 4: Reject 3+ faces with no prominent speaker (distant group / event crowd)
     if total_faces >= 3 and len(prominent) == 0:
         return {
             "category": "CROWD",
             "is_valid_discussion": False,
             "confidence": 0.15,
             "bg_motion": round(bg_motion, 2),
+            "max_head_shift": round(max_head_shift, 2),
+            "active_speaker_score": asd_score,
             "face_count": total_faces,
             "live_face_count": live_count,
             "faces": raw_faces,
             "reason": f"multi_small_faces ({total_faces} small/medium faces)",
         }
 
-    # Rule 4: Reject Static Media / Photographs (faces present, zero local mouth/face motion)
-    if has_motion_pair and (prominent or medium) and live_count == 0 and bg_motion < 4.0:
+    # Rule 5: Reject Static Media / Photographs (faces present, zero local mouth/face motion)
+    if has_motion_pair and (prominent or medium) and live_count == 0 and bg_motion < 4.5:
         return {
             "category": "STATIC_MEDIA",
             "is_valid_discussion": False,
             "confidence": 0.15,
             "bg_motion": round(bg_motion, 2),
+            "max_head_shift": round(max_head_shift, 2),
+            "active_speaker_score": 0.0,
             "face_count": total_faces,
             "live_face_count": 0,
             "faces": raw_faces,
             "reason": "static_photograph_no_speaker_motion",
         }
 
-    # Rule 5: Reject B-Roll (no prominent or live medium faces)
+    # Rule 6: Reject B-Roll (no prominent or live medium faces)
     if len(prominent) == 0 and len(live_medium) == 0:
         return {
             "category": "BROLL",
             "is_valid_discussion": False,
             "confidence": 0.05,
             "bg_motion": round(bg_motion, 2),
+            "max_head_shift": round(max_head_shift, 2),
+            "active_speaker_score": 0.0,
             "face_count": total_faces,
             "live_face_count": live_count,
             "faces": raw_faces,
             "reason": "no_prominent_speaker",
         }
 
-    # Rule 6: TWO_PERSON_INTERVIEW (2 prominent/medium separated live faces on steady background)
+    # Rule 7: TWO_PERSON_INTERVIEW (2 prominent separated live faces on steady studio background)
     if len(prominent) >= 2 and total_faces <= 2:
         f1, f2 = prominent[0], prominent[1]
         sep = abs(f1["center"][0] - f2["center"][0])
@@ -332,44 +385,47 @@ def classify_discussion_frame(
                 "is_valid_discussion": True,
                 "confidence": 0.94,
                 "bg_motion": round(bg_motion, 2),
+                "max_head_shift": round(max_head_shift, 2),
+                "active_speaker_score": asd_score,
                 "face_count": total_faces,
                 "live_face_count": live_count,
                 "faces": raw_faces,
                 "reason": "two_live_interview_participants",
             }
 
-    # Rule 7: SPLIT_SCREEN_INTERVIEW (2-3 steady studio panels with >= 1 prominent live speaker)
-    if 2 <= (len(prominent) + len(medium)) <= 3 and len(live_prominent) >= 1 and bg_motion < 10.0:
-        # Distinguish host + static photo vs split-screen live guests
+    # Rule 8: SPLIT_SCREEN_INTERVIEW (2-3 steady studio panels with >= 2 live speakers)
+    if 2 <= (len(prominent) + len(medium)) <= 3 and len(live_prominent) >= 1 and bg_motion < 5.2:
         if len(live_speakers) >= 2:
             return {
                 "category": "SPLIT_SCREEN_INTERVIEW",
                 "is_valid_discussion": True,
                 "confidence": 0.90,
                 "bg_motion": round(bg_motion, 2),
+                "max_head_shift": round(max_head_shift, 2),
+                "active_speaker_score": asd_score,
                 "face_count": total_faces,
                 "live_face_count": live_count,
                 "faces": raw_faces,
                 "reason": f"split_screen_discussion ({live_count} live speakers)",
             }
 
-    # Rule 8: HOST_WITH_ARTICLE / HOST_WITH_SUPPORTING_MEDIA
-    # 1 prominent live host + smaller/static supporting photo(s) on steady studio background
-    if len(live_prominent) == 1 and (len(small_faces) >= 1 or len(medium) >= 1 or len(static_prominent) >= 1) and bg_motion < 10.5:
+    # Rule 9: HOST_WITH_ARTICLE (1 prominent live host + smaller/static supporting photo(s))
+    if len(live_prominent) == 1 and (len(small_faces) >= 1 or len(medium) >= 1 or len(static_prominent) >= 1) and bg_motion < 5.2:
         return {
             "category": "HOST_WITH_ARTICLE",
             "is_valid_discussion": True,
             "confidence": 0.90,
             "bg_motion": round(bg_motion, 2),
+            "max_head_shift": round(max_head_shift, 2),
+            "active_speaker_score": asd_score,
             "face_count": total_faces,
             "live_face_count": live_count,
             "faces": raw_faces,
             "reason": "live_host_with_supporting_article_or_media",
         }
 
-    # Rule 9: HOST_COMMENTARY / SINGLE_INTERVIEW_SPEAKER
-    # 1 prominent live speaker on steady background (centered or studio-framed)
-    if len(live_prominent) == 1 and total_faces == 1 and bg_motion < 11.0:
+    # Rule 10: HOST_COMMENTARY / SINGLE_INTERVIEW_SPEAKER
+    if len(live_prominent) == 1 and total_faces == 1 and bg_motion < 5.2:
         f0 = live_prominent[0]
         cx_norm = f0["center"][0] / eval_w
         cy_norm = f0["center"][1] / eval_h
@@ -379,19 +435,23 @@ def classify_discussion_frame(
                 "is_valid_discussion": True,
                 "confidence": 0.88,
                 "bg_motion": round(bg_motion, 2),
+                "max_head_shift": round(max_head_shift, 2),
+                "active_speaker_score": asd_score,
                 "face_count": total_faces,
                 "live_face_count": live_count,
                 "faces": raw_faces,
                 "reason": "visible_live_host_or_speaker",
             }
 
-    # Rule 10: Medium single live speaker in studio framing
-    if len(live_medium) == 1 and total_faces == 1 and bg_motion < 8.0:
+    # Rule 11: Medium single live speaker in studio framing
+    if len(live_medium) == 1 and total_faces == 1 and bg_motion < 5.0:
         return {
             "category": "SINGLE_INTERVIEW_SPEAKER",
             "is_valid_discussion": True,
             "confidence": 0.76,
             "bg_motion": round(bg_motion, 2),
+            "max_head_shift": round(max_head_shift, 2),
+            "active_speaker_score": asd_score,
             "face_count": total_faces,
             "live_face_count": live_count,
             "faces": raw_faces,
@@ -403,6 +463,8 @@ def classify_discussion_frame(
         "is_valid_discussion": False,
         "confidence": 0.25,
         "bg_motion": round(bg_motion, 2),
+        "max_head_shift": round(max_head_shift, 2),
+        "active_speaker_score": asd_score,
         "face_count": total_faces,
         "live_face_count": live_count,
         "faces": raw_faces,

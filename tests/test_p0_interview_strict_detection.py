@@ -214,8 +214,8 @@ def test_zero_clips_returns_empty_never_random_fallback():
 
 def test_v5_cache_version_invalidates_v4_and_v3():
     """Verify v5_strict_twoperson_multistage invalidates older v4/v3 cache rows."""
-    assert INTERVIEW_FILTER_VERSION == "v6_visible_speaker_multistage"
-    assert STRICT_FILTER_VERSION == "v6_visible_speaker_multistage"
+    assert INTERVIEW_FILTER_VERSION == "v8_dedup_asd_visible_speaker"
+    assert STRICT_FILTER_VERSION == "v8_dedup_asd_visible_speaker"
 
     video_hash = f"v5_inval_{uuid.uuid4().hex[:10]}"
     for old_ver in ("v3_strict_man_to_man", "v4_strict_man_to_man_dialogue"):

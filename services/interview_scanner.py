@@ -32,7 +32,7 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-INTERVIEW_FILTER_VERSION = "v6_visible_speaker_multistage"
+INTERVIEW_FILTER_VERSION = "v8_dedup_asd_visible_speaker"
 STRICT_FILTER_VERSION = INTERVIEW_FILTER_VERSION
 
 
@@ -589,6 +589,230 @@ class InterviewScanner:
         return video_path, verified_segments
 
     @staticmethod
+    def _extract_audio_rms_envelope(video_path: Path, bin_sec: float = 0.5) -> dict[int, float]:
+        """
+        Compute a lightweight per-0.5s audio RMS energy map using PyAV in a single fast pass.
+        Returns {bin_index: rms_float}. Empty dict if no audio stream.
+        """
+        envelope: dict[int, float] = {}
+        try:
+            import av
+            import numpy as np
+
+            with av.open(str(video_path)) as container:
+                if not container.streams.audio:
+                    return envelope
+                astream = container.streams.audio[0]
+                tb = float(astream.time_base)
+                bins: dict[int, list[float]] = {}
+                for frame in container.decode(astream):
+                    pts_s = float(frame.pts * tb) if frame.pts is not None else 0.0
+                    arr = frame.to_ndarray()
+                    if arr.size == 0:
+                        continue
+                    f_arr = arr.astype(np.float32)
+                    if arr.dtype == np.int16:
+                        f_arr /= 32768.0
+                    elif arr.dtype == np.int32:
+                        f_arr /= 2147483648.0
+                    rms = float(np.sqrt(np.mean(f_arr * f_arr)))
+                    b = int(max(0.0, pts_s) / bin_sec)
+                    bins.setdefault(b, []).append(rms)
+                for b, vals in bins.items():
+                    envelope[b] = sum(vals) / len(vals)
+        except Exception as exc:
+            logger.debug("Audio RMS envelope extraction skipped on %s: %s", video_path.name, exc)
+        return envelope
+
+    @staticmethod
+    def _compute_clip_dhashes(video_path: Optional[Path], clips: list[InterviewSegment]) -> dict[int, list[int]]:
+        """
+        Compute 64-bit perceptual difference hashes (dHash) at 20%, 50%, 80% of each clip
+        in a single PyAV pass for Level B repeated-footage deduplication.
+        """
+        hashes: dict[int, list[int]] = {}
+        if not video_path or not video_path.is_file() or not clips:
+            return hashes
+        try:
+            import av
+            import cv2
+
+            with av.open(str(video_path)) as container:
+                if not container.streams.video:
+                    return hashes
+                stream = container.streams.video[0]
+                stream.codec_context.thread_type = "AUTO"
+                tb = float(stream.time_base)
+
+                for idx, c in enumerate(clips):
+                    pts_targets = [
+                        c.start_sec + c.duration_sec * 0.20,
+                        c.start_sec + c.duration_sec * 0.50,
+                        c.start_sec + c.duration_sec * 0.80,
+                    ]
+                    clip_hashes: list[int] = []
+                    for ts in pts_targets:
+                        try:
+                            container.seek(max(0, int(ts / tb)), stream=stream)
+                            for frame in container.decode(stream):
+                                f_ts = float(frame.pts * tb) if frame.pts is not None else ts
+                                if f_ts < ts - 0.15:
+                                    continue
+                                gray = cv2.resize(
+                                    cv2.cvtColor(frame.to_ndarray(format="bgr24"), cv2.COLOR_BGR2GRAY),
+                                    (9, 8),
+                                )
+                                diff = gray[:, 1:] > gray[:, :-1]
+                                h_val = 0
+                                for bit in diff.flatten():
+                                    h_val = (h_val << 1) | int(bool(bit))
+                                clip_hashes.append(h_val)
+                                break
+                        except Exception:
+                            continue
+                    if len(clip_hashes) == 3:
+                        hashes[idx] = clip_hashes
+        except Exception as exc:
+            logger.debug("Perceptual dHash computation skipped: %s", exc)
+        return hashes
+
+    @staticmethod
+    def _text_similarity(a: str, b: str) -> float:
+        """Compute Jaccard token similarity between two transcript strings."""
+        wa = set(re.findall(r"[a-z0-9]+", (a or "").lower()))
+        wb = set(re.findall(r"[a-z0-9]+", (b or "").lower()))
+        if not wa and not wb:
+            return 1.0
+        if not wa or not wb:
+            return 0.0
+        return len(wa & wb) / max(1, len(wa | wb))
+
+    @classmethod
+    def deduplicate_interview_segments(
+        cls,
+        clips: list[InterviewSegment],
+        video_path: Optional[Path] = None,
+    ) -> list[InterviewSegment]:
+        """
+        Level A + Level B Multi-Stage Source Deduplication:
+          - Level A: Exact, contained, and substantially overlapping source intervals.
+            Partially overlapping intervals preserve unique non-overlapping footage (>= 3.5s).
+          - Level B: Perceptual 3-frame dHash + transcript similarity check catches repeated
+            identical footage at different source timestamps while preserving distinct clips
+            of the same host in the same studio background.
+        """
+        if not clips:
+            return []
+
+        # Sort by start_sec, then prefer higher confidence / longer duration
+        ordered = sorted(
+            clips,
+            key=lambda c: (round(c.start_sec, 2), -round(c.interview_confidence, 3), -round(c.duration_sec, 2)),
+        )
+
+        # Level A: Source interval deduplication
+        unique_a: list[InterviewSegment] = []
+        removed_dup_count = 0
+        for c in ordered:
+            c_start = round(float(c.start_sec), 2)
+            c_end = round(float(c.end_sec), 2)
+            c_dur = round(c_end - c_start, 2)
+            if c_dur < 0.5:
+                continue
+
+            is_dup = False
+            for prev in unique_a:
+                # Exact or near-exact duplicate (tolerance 0.75s)
+                if abs(c_start - prev.start_sec) <= 0.75 and abs(c_end - prev.end_sec) <= 0.75:
+                    is_dup = True
+                    break
+                # Fully contained duplicate
+                if c_start >= prev.start_sec - 0.5 and c_end <= prev.end_sec + 0.5:
+                    is_dup = True
+                    break
+                # Overlapping source interval
+                ov = min(prev.end_sec, c_end) - max(prev.start_sec, c_start)
+                if ov > 0:
+                    min_d = max(0.1, min(prev.duration_sec, c_dur))
+                    if (ov / min_d) >= 0.50:
+                        is_dup = True
+                        break
+                    # Partial overlap (< 50%): trim c_start past prev.end_sec to preserve unique tail
+                    if c_start < prev.end_sec < c_end:
+                        new_start = round(prev.end_sec, 2)
+                        new_dur = round(c_end - new_start, 2)
+                        if new_dur >= 3.5:
+                            c.start_sec = new_start
+                            c.duration_sec = new_dur
+                            c.start_time = format_timestamp_mmss(new_start)
+                            c_start = new_start
+                            c_dur = new_dur
+                        else:
+                            is_dup = True
+                            break
+
+            if is_dup:
+                removed_dup_count += 1
+                logger.info(
+                    "Duplicate prevention (Level A): rejected duplicate/overlapping clip %.2f-%.2fs ('%s')",
+                    c_start, c_end, c.label,
+                )
+            else:
+                c.start_sec = c_start
+                c.end_sec = c_end
+                c.duration_sec = c_dur
+                c.start_time = format_timestamp_mmss(c_start)
+                c.end_time = format_timestamp_mmss(c_end)
+                unique_a.append(c)
+
+        # Level B: Perceptual repeated-footage deduplication across different source timestamps
+        dhashes = cls._compute_clip_dhashes(video_path, unique_a)
+        final_clips: list[InterviewSegment] = []
+        kept_indices: list[int] = []
+        for idx, c in enumerate(unique_a):
+            h_cur = dhashes.get(idx)
+            is_visual_repeat = False
+            if h_cur is not None:
+                for k_idx in kept_indices:
+                    h_prev = dhashes.get(k_idx)
+                    if h_prev is None:
+                        continue
+                    # Compare all 3 representative frames (64-bit Hamming distance <= 4 per frame)
+                    dists = [(h_cur[j] ^ h_prev[j]).bit_count() for j in range(3)]
+                    if max(dists) <= 4:
+                        # Require supporting transcript similarity (or empty transcripts) so distinct
+                        # commentary by the same host on the same backdrop is NEVER falsely dropped
+                        t_sim = cls._text_similarity(c.transcript, unique_a[k_idx].transcript)
+                        if t_sim >= 0.75:
+                            is_visual_repeat = True
+                            removed_dup_count += 1
+                            logger.info(
+                                "Duplicate prevention (Level B): rejected visually repeated footage %.2f-%.2fs "
+                                "(matches %.2f-%.2fs, hamming=%s, text_sim=%.2f)",
+                                c.start_sec, c.end_sec, unique_a[k_idx].start_sec, unique_a[k_idx].end_sec, dists, t_sim,
+                            )
+                            break
+            if not is_visual_repeat:
+                final_clips.append(c)
+                kept_indices.append(idx)
+
+        for new_id, c in enumerate(final_clips, start=1):
+            c.segment_id = new_id
+
+        if removed_dup_count:
+            logger.info("Duplicate prevention summary: removed %d duplicate clip(s), %d unique clip(s) kept.", removed_dup_count, len(final_clips))
+        return final_clips
+
+    @classmethod
+    def _resolve_timeline_overlaps(
+        cls,
+        clips: list[InterviewSegment],
+        video_path: Optional[Path] = None,
+    ) -> list[InterviewSegment]:
+        """Stage F — Deduplicate source intervals/content and guarantee zero timeline overlaps."""
+        return cls.deduplicate_interview_segments(clips, video_path=video_path)
+
+    @staticmethod
     def _sample_video_pairs_pyav(
         video_path: Path,
         timestamps: list[float],
@@ -815,25 +1039,29 @@ class InterviewScanner:
                 seg_sample_map.append((seg, ts_list))
                 all_ts.extend(ts_list)
 
-            pairs = self._sample_video_pairs_pyav(video_path, all_ts, delta_sec=0.25)
+            pairs = self._sample_video_pairs_pyav(video_path, all_ts, delta_sec=0.18)
+            audio_env = self._extract_audio_rms_envelope(video_path, bin_sec=0.5)
             verified_real: list[InterviewSegment] = []
+            rejected_count = 0
 
             for idx, (seg, ts_list) in enumerate(seg_sample_map):
                 if progress_cb:
                     pct = 85 + int((idx / max(1, len(seg_sample_map))) * 13)
                     progress_cb(pct, f"Verifying visible speaker & scene boundaries for clip #{seg.segment_id}...")
 
-                # Classify every sampled timestamp
+                # Classify every sampled timestamp with audio-visual ASD context
                 classified_pts: list[tuple[float, dict[str, Any]]] = []
                 for ts in ts_list:
                     pair = pairs.get(ts)
                     if pair is None:
                         continue
                     f1, f2 = pair
-                    cls_res = classify_discussion_frame(f1, f2, det=det)
+                    a_rms = audio_env.get(int(ts / 0.5)) if audio_env else None
+                    cls_res = classify_discussion_frame(f1, f2, det=det, audio_rms=a_rms)
                     classified_pts.append((ts, cls_res))
 
                 if not classified_pts:
+                    rejected_count += 1
                     continue
 
                 # Split into contiguous valid discussion runs (no internal B-roll/public-event allowed)
@@ -849,7 +1077,18 @@ class InterviewScanner:
                 if cur_run:
                     valid_runs.append(cur_run)
 
-                step_pad = max(0.4, (seg.duration_sec / max(2, len(ts_list))) * 0.45)
+                if not valid_runs:
+                    rejected_count += 1
+                    rej_cats = [r.get("category", "UNKNOWN") for _, r in classified_pts]
+                    dom_rej = max(set(rej_cats), key=rej_cats.count)
+                    reasons = "; ".join(sorted(set(str(r.get("reason", "")) for _, r in classified_pts))[:2])
+                    logger.info(
+                        "Candidate #%d [%.1f-%.1fs] REJECTED (%s): %s",
+                        seg.segment_id, seg.start_sec, seg.end_sec, dom_rej, reasons,
+                    )
+                    continue
+
+                step_pad = max(0.35, (seg.duration_sec / max(2, len(ts_list))) * 0.40)
                 for run in valid_runs:
                     if len(run) < 2:
                         continue
@@ -862,10 +1101,17 @@ class InterviewScanner:
                     cats = [r["category"] for _, r in run]
                     dom_cat = max(set(cats), key=cats.count)
                     avg_conf = round(sum(float(r["confidence"]) for _, r in run) / len(run), 3)
+                    avg_asd = round(sum(float(r.get("active_speaker_score", 0.0)) for _, r in run) / len(run), 3)
+                    avg_bg = round(sum(float(r.get("bg_motion", 0.0)) for _, r in run) / len(run), 2)
                     speaker_lbl = (
                         "Two-Person Interview"
                         if dom_cat in ("TWO_PERSON_INTERVIEW", "SPLIT_SCREEN_INTERVIEW")
                         else "Host Commentary"
+                    )
+                    reason_str = f"{dom_cat} ({len(run)}/{len(classified_pts)} clean, asd={avg_asd:.2f}, bg={avg_bg:.1f})"
+                    logger.info(
+                        "Candidate #%d [%.1f-%.1fs -> %.1f-%.1fs] ACCEPTED: %s",
+                        seg.segment_id, seg.start_sec, seg.end_sec, run_start, run_end, reason_str,
                     )
                     verified_real.append(InterviewSegment(
                         segment_id=len(verified_real) + 1,
@@ -882,9 +1128,14 @@ class InterviewScanner:
                         is_man_to_man_interview=(dom_cat in ("TWO_PERSON_INTERVIEW", "SPLIT_SCREEN_INTERVIEW")),
                         interview_confidence=avg_conf,
                         category=dom_cat,
-                        acceptance_reason=f"{dom_cat} ({len(run)}/{len(classified_pts)} clean frames, conf={avg_conf:.2f})",
+                        acceptance_reason=reason_str,
                     ))
 
+            verified_real = self._resolve_timeline_overlaps(verified_real, video_path=video_path)
+            logger.info(
+                "Stage F summary (ver=%s): %d candidate(s) -> %d accepted, %d rejected.",
+                INTERVIEW_FILTER_VERSION, len(seg_sample_map), len(verified_real), rejected_count,
+            )
             if not verified_real and segments:
                 logger.warning("Strict visible-speaker filter produced 0 valid discussion clips.")
                 return []

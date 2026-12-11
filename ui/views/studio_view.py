@@ -790,18 +790,36 @@ class StudioView(QWidget):
         timing_layout.addWidget(mix_hint)
 
         # Control 3: Scene Transition Sound Effects (SFX)
-        box_sfx = QFrame()
-        box_sfx.setStyleSheet("background-color: #16161A; border: 1px solid #2C2C35; border-radius: 8px; padding: 10px;")
-        box_sfx_layout = QVBoxLayout(box_sfx)
-        box_sfx_layout.setSpacing(8)
+        from services.sfx_manager import CURATED_SFX_CATALOG
+        from ui.widgets.sfx_preview_panel import SFXPreviewBar
+
+        self.box_sfx = QFrame()
+        self.box_sfx.setObjectName("sfxBox")
+        # Strictly scoped to #sfxBox so borders & padding NEVER cascade into child widgets!
+        self.box_sfx.setStyleSheet("""
+            QFrame#sfxBox {
+                background-color: #16161A;
+                border: 1px solid #2C2C35;
+                border-radius: 8px;
+            }
+            QFrame#sfxBox QLabel {
+                border: none;
+                padding: 0px;
+                background: transparent;
+            }
+        """)
+        box_sfx_layout = QVBoxLayout(self.box_sfx)
+        box_sfx_layout.setContentsMargins(14, 14, 14, 14)
+        box_sfx_layout.setSpacing(10)
 
         sfx_header = QHBoxLayout()
+        sfx_header.setSpacing(8)
         sfx_title = QLabel("🔊 Scene Transition Sound Effects (SFX)")
-        sfx_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #F4F4F5;")
-        self.lbl_sfx_badge = QLabel("6 Active")
+        sfx_title.setStyleSheet("font-size: 13px; font-weight: 700; color: #F4F4F5;")
+        self.lbl_sfx_badge = QLabel(f"{len(CURATED_SFX_CATALOG)} Active")
         self.lbl_sfx_badge.setStyleSheet(
-            "background-color: #1E1B4B; color: #818CF8; border: 1px solid #4338CA; "
-            "border-radius: 4px; font-size: 9px; font-weight: 700; padding: 1px 6px;"
+            "QLabel { background-color: #1E1B4B; color: #818CF8; border: 1px solid #4338CA; "
+            "border-radius: 4px; font-size: 10px; font-weight: 700; padding: 2px 8px; }"
         )
         sfx_header.addWidget(sfx_title)
         sfx_header.addStretch()
@@ -810,53 +828,98 @@ class StudioView(QWidget):
 
         # Actions row
         actions_row = QHBoxLayout()
-        actions_row.setSpacing(6)
+        actions_row.setSpacing(8)
         lbl_sfx_info = QLabel("Random non-repeating placement across scene cuts:")
-        lbl_sfx_info.setStyleSheet("font-size: 11px; color: #71717A;")
+        lbl_sfx_info.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        lbl_sfx_info.setWordWrap(True)
+
+        btn_sfx_import = QPushButton("📂 Import SFX")
+        btn_sfx_import.setObjectName("secondaryButton")
+        btn_sfx_import.setMinimumHeight(32)
+        btn_sfx_import.setStyleSheet("font-size: 11px; font-weight: 600; padding: 4px 12px;")
+        btn_sfx_import.setToolTip("Import and preview a custom local audio file (.wav, .mp3, .ogg, .flac).")
+        btn_sfx_import.clicked.connect(self._on_import_custom_sfx_clicked)
 
         btn_sfx_select_all = QPushButton("Select All")
         btn_sfx_select_all.setObjectName("secondaryButton")
-        btn_sfx_select_all.setFixedHeight(24)
-        btn_sfx_select_all.setStyleSheet("font-size: 10px; padding: 2px 8px;")
+        btn_sfx_select_all.setMinimumHeight(32)
+        btn_sfx_select_all.setStyleSheet("font-size: 11px; font-weight: 600; padding: 4px 12px;")
         btn_sfx_select_all.clicked.connect(self._select_all_sfx)
 
         btn_sfx_clear_all = QPushButton("Clear All")
         btn_sfx_clear_all.setObjectName("secondaryButton")
-        btn_sfx_clear_all.setFixedHeight(24)
-        btn_sfx_clear_all.setStyleSheet("font-size: 10px; padding: 2px 8px;")
+        btn_sfx_clear_all.setMinimumHeight(32)
+        btn_sfx_clear_all.setStyleSheet("font-size: 11px; font-weight: 600; padding: 4px 12px;")
         btn_sfx_clear_all.clicked.connect(self._clear_all_sfx)
 
-        actions_row.addWidget(lbl_sfx_info)
-        actions_row.addStretch()
+        actions_row.addWidget(lbl_sfx_info, stretch=1)
+        actions_row.addWidget(btn_sfx_import)
         actions_row.addWidget(btn_sfx_select_all)
         actions_row.addWidget(btn_sfx_clear_all)
         box_sfx_layout.addLayout(actions_row)
 
-        # 6 Curated Sound Effects checkboxes
-        from services.sfx_manager import CURATED_SFX_CATALOG
+        # 16 Curated Sound Effects in clean 2-column grid paired with dedicated 🔊 Preview buttons
         self._sfx_checkboxes: dict[str, QCheckBox] = {}
+        self._sfx_preview_buttons: dict[str, QPushButton] = {}
+        self._custom_sfx_paths: dict[str, Path] = {}
         sfx_grid = QGridLayout()
-        sfx_grid.setSpacing(6)
+        sfx_grid.setHorizontalSpacing(10)
+        sfx_grid.setVerticalSpacing(6)
 
         for idx, item in enumerate(CURATED_SFX_CATALOG):
+            cell_w = QFrame()
+            cell_w.setStyleSheet(
+                "QFrame { background-color: #1B1C24; border: 1px solid #272935; border-radius: 6px; }"
+            )
+            cell_w.setMinimumHeight(34)
+            cell_l = QHBoxLayout(cell_w)
+            cell_l.setContentsMargins(8, 4, 6, 4)
+            cell_l.setSpacing(6)
+
             cb = QCheckBox(item["name"])
             cb.setChecked(True)
-            cb.setStyleSheet("font-size: 11px; font-weight: 600; color: #E2E8F0;")
+            cb.setStyleSheet("QCheckBox { font-size: 11px; font-weight: 600; color: #E2E8F0; border: none; padding: 0px; }")
             cb.setToolTip(item["description"])
             cb.toggled.connect(self._update_sfx_badge)
             self._sfx_checkboxes[item["id"]] = cb
-            r = idx // 3
-            c = idx % 3
-            sfx_grid.addWidget(cb, r, c)
+
+            btn_prev = QPushButton("🔊")
+            btn_prev.setMinimumSize(30, 26)
+            btn_prev.setToolTip(f"Preview '{item['name']}' audio without changing selection")
+            btn_prev.setStyleSheet(
+                "QPushButton { background-color: #1E293B; color: #38BDF8; border: 1px solid #334155; "
+                "border-radius: 4px; font-size: 12px; padding: 2px 6px; }"
+                "QPushButton:hover { background-color: #334155; }"
+            )
+            sfx_id_cap = item["id"]
+            btn_prev.clicked.connect(lambda _chk=False, sid=sfx_id_cap: self._preview_sfx_by_id(sid))
+            self._sfx_preview_buttons[item["id"]] = btn_prev
+
+            cell_l.addWidget(cb, stretch=1)
+            cell_l.addWidget(btn_prev)
+
+            r = idx // 2
+            c = idx % 2
+            sfx_grid.addWidget(cell_w, r, c)
 
         box_sfx_layout.addLayout(sfx_grid)
+
+        # Interactive SFX & Transition Audio Preview Deck (independent of selection)
+        self.sfx_preview_bar = SFXPreviewBar(
+            get_project_volume_cb=lambda: self.slider_sfx_vol.value() if hasattr(self, "slider_sfx_vol") else 35,
+            parent=self,
+        )
+        self.sfx_preview_bar.sfxExplicitlySelected.connect(self._on_sfx_explicitly_selected)
+        box_sfx_layout.addWidget(self.sfx_preview_bar)
 
         # Volume / Intensity control slider
         vol_header = QHBoxLayout()
         vol_lbl = QLabel("SFX Volume / Intensity:")
-        vol_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #A1A1AA;")
+        vol_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #CBD5E1;")
         self.lbl_sfx_vol_val = QLabel("35%")
-        self.lbl_sfx_vol_val.setStyleSheet("font-size: 11px; font-weight: 700; color: #38BDF8;")
+        self.lbl_sfx_vol_val.setStyleSheet("font-size: 12px; font-weight: 700; color: #38BDF8;")
+        self.lbl_sfx_vol_val.setMinimumWidth(self.lbl_sfx_vol_val.fontMetrics().horizontalAdvance("100%") + 10)
+        self.lbl_sfx_vol_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         vol_header.addWidget(vol_lbl)
         vol_header.addStretch()
         vol_header.addWidget(self.lbl_sfx_vol_val)
@@ -865,10 +928,11 @@ class StudioView(QWidget):
         self.slider_sfx_vol = QSlider(Qt.Horizontal)
         self.slider_sfx_vol.setRange(0, 100)
         self.slider_sfx_vol.setValue(35)
+        self.slider_sfx_vol.setMinimumHeight(22)
         self.slider_sfx_vol.valueChanged.connect(lambda v: self.lbl_sfx_vol_val.setText(f"{v}%"))
         box_sfx_layout.addWidget(self.slider_sfx_vol)
 
-        timing_layout.addWidget(box_sfx)
+        timing_layout.addWidget(self.box_sfx)
 
         dock_layout.addWidget(card_timing)
 
@@ -1908,12 +1972,63 @@ class StudioView(QWidget):
                 "border-radius: 4px; font-size: 9px; font-weight: 700; padding: 1px 6px;"
             )
 
+    def _preview_sfx_by_id(self, sfx_id: str) -> None:
+        """Preview a curated or custom sound effect WITHOUT changing checkbox selection."""
+        from services.sfx_manager import CURATED_SFX_CATALOG, SFXManager
+        mgr = SFXManager()
+        sfx_name = sfx_id
+        for item in CURATED_SFX_CATALOG:
+            if item["id"] == sfx_id:
+                sfx_name = item["name"]
+                break
+        sfx_path = self._custom_sfx_paths.get(sfx_id) or mgr.get_sfx_path(sfx_id)
+        if sfx_path is None:
+            self.sfx_preview_bar.preview_sfx(sfx_id, sfx_name, Path(f"missing_{sfx_id}.wav"))
+            return
+        self.sfx_preview_bar.preview_sfx(sfx_id, sfx_name, sfx_path, auto_play=True)
+
+    def _on_import_custom_sfx_clicked(self) -> None:
+        """Allow user to import and preview a custom audio file before selecting it."""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Custom Sound Effect",
+            "",
+            "Audio Files (*.wav *.mp3 *.ogg *.flac *.m4a *.aac);;All Files (*.*)",
+        )
+        if not path:
+            return
+        p = Path(path)
+        custom_id = f"custom:{p.resolve()}"
+        self._custom_sfx_paths[custom_id] = p
+        self.sfx_preview_bar.preview_sfx(custom_id, p.stem, p, auto_play=True)
+
+    def _on_sfx_explicitly_selected(self, sfx_id: str, file_path: str) -> None:
+        """Explicitly select/apply the previewed sound effect (separate from previewing)."""
+        if sfx_id in self._sfx_checkboxes:
+            self._sfx_checkboxes[sfx_id].setChecked(True)
+            self._update_sfx_badge()
+        elif sfx_id.startswith("custom:"):
+            self._custom_sfx_paths[sfx_id] = Path(file_path)
+            if sfx_id not in self._sfx_checkboxes:
+                cb = QCheckBox(Path(file_path).stem)
+                cb.setChecked(True)
+                cb.setStyleSheet("font-size: 11px; font-weight: 600; color: #38BDF8;")
+                cb.toggled.connect(self._update_sfx_badge)
+                self._sfx_checkboxes[sfx_id] = cb
+            else:
+                self._sfx_checkboxes[sfx_id].setChecked(True)
+            self._update_sfx_badge()
+
     def get_selected_sfx_ids(self) -> list[str]:
-        """Return IDs of user-selected transition sound effects."""
-        return [
-            sfx_id for sfx_id, cb in getattr(self, "_sfx_checkboxes", {}).items()
-            if cb.isChecked()
-        ]
+        """Return IDs or custom paths of user-selected transition sound effects."""
+        out: list[str] = []
+        for sfx_id, cb in getattr(self, "_sfx_checkboxes", {}).items():
+            if cb.isChecked():
+                if sfx_id in getattr(self, "_custom_sfx_paths", {}):
+                    out.append(str(self._custom_sfx_paths[sfx_id]))
+                else:
+                    out.append(sfx_id)
+        return out
 
     def set_selected_sfx_ids(self, sfx_ids: Sequence[str]) -> None:
         """Programmatically select specific transition sound effects."""
@@ -2127,6 +2242,8 @@ class StudioView(QWidget):
         self._open_interview_selector_dialog()
 
     def _open_interview_selector_dialog(self) -> None:
+        if hasattr(self, "sfx_preview_bar"):
+            self.sfx_preview_bar.stop()
         if not getattr(self, "_scanned_interview_segments", []):
             QMessageBox.information(
                 self,
@@ -2304,6 +2421,8 @@ class StudioView(QWidget):
     get_config = get_render_config
 
     def _start_render(self) -> None:
+        if hasattr(self, "sfx_preview_bar"):
+            self.sfx_preview_bar.stop()
         if getattr(self, "_worker", None) is not None and self._worker.isRunning():
             return
         audio_text = self.edit_audio.text().strip()

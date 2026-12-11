@@ -362,23 +362,71 @@ class InterviewCompiler:
         )
 
     def _clean_confirmed_clips(self, raw_clips: list[dict[str, Any]], total_duration: float) -> list[dict[str, Any]]:
-        """Validate, sort, and clamp confirmed interview clips by target start time."""
+        """
+        Level D Final Rendering Protection:
+          - Validate source video existence and trim ranges.
+          - Enforce per-output unique source footage registry (reject exact, contained,
+            or substantially overlapping source intervals even if target placements differ).
+          - Sort chronologically by target placement and resolve any target overlaps.
+        """
         cleaned = []
+        used_source_intervals: dict[str, list[tuple[float, float]]] = {}
+        removed_dups = 0
+
         for c in raw_clips:
             source = c.get("source_video", "")
             if not source or not Path(source).exists():
                 logger.warning("Skipping interview clip with missing source video: %s", source)
                 continue
 
-            trim_start = max(0.0, float(c.get("trim_start_sec", 0.0)))
-            trim_end = max(trim_start + 0.5, float(c.get("trim_end_sec", trim_start + 1.0)))
-            dur = round(trim_end - trim_start, 2)
+            resolved_src = str(Path(source).resolve())
+            trim_start = round(max(0.0, float(c.get("trim_start_sec", 0.0))), 3)
+            trim_end = round(max(trim_start + 0.5, float(c.get("trim_end_sec", trim_start + 1.0))), 3)
+            dur = round(trim_end - trim_start, 3)
+
+            # Level D: Check per-output source interval registry to guarantee zero duplicate footage
+            src_used = used_source_intervals.setdefault(resolved_src, [])
+            skip_dup = False
+            for u_start, u_end in src_used:
+                u_dur = max(0.1, u_end - u_start)
+                if abs(trim_start - u_start) <= 0.75 and abs(trim_end - u_end) <= 0.75:
+                    skip_dup = True
+                    break
+                if trim_start >= u_start - 0.5 and trim_end <= u_end + 0.5:
+                    skip_dup = True
+                    break
+                ov = min(u_end, trim_end) - max(u_start, trim_start)
+                if ov > 0:
+                    min_d = max(0.1, min(u_dur, dur))
+                    if (ov / min_d) >= 0.50:
+                        skip_dup = True
+                        break
+                    # Partial overlap: trim start past already-used end if >= 1.0s remains
+                    if trim_start < u_end < trim_end and (trim_end - u_end) >= 1.0:
+                        trim_start = round(u_end, 3)
+                        dur = round(trim_end - trim_start, 3)
+                    elif trim_start < u_start < trim_end and (u_start - trim_start) >= 1.0:
+                        trim_end = round(u_start, 3)
+                        dur = round(trim_end - trim_start, 3)
+                    else:
+                        skip_dup = True
+                        break
+
+            if skip_dup or dur < 0.5:
+                removed_dups += 1
+                logger.warning(
+                    "Render duplicate protection (Level D): blocked duplicate source interval %.2f-%.2fs ('%s')",
+                    trim_start, trim_end, c.get("label", "Interview Clip"),
+                )
+                continue
+
+            src_used.append((trim_start, trim_end))
             target_start = max(0.0, float(c.get("target_start_sec", trim_start)))
-            target_end = round(target_start + dur, 2)
+            target_end = round(target_start + dur, 3)
 
             cleaned.append({
                 "segment_id": int(c.get("segment_id", len(cleaned) + 1)),
-                "source_video": str(Path(source).resolve()),
+                "source_video": resolved_src,
                 "trim_start_sec": trim_start,
                 "trim_end_sec": trim_end,
                 "duration_sec": dur,
@@ -395,13 +443,16 @@ class InterviewCompiler:
                 "norm_h": float(c.get("norm_h", 1.0)),
             })
 
+        if removed_dups:
+            logger.info("Final render plan deduplication removed %d duplicate clip(s).", removed_dups)
+
         # Sort chronologically and resolve any overlapping target intervals
         cleaned.sort(key=lambda x: x["target_start_sec"])
         prev_end = 0.0
         for item in cleaned:
             if item["target_start_sec"] < prev_end:
-                item["target_start_sec"] = round(prev_end, 2)
-                item["target_end_sec"] = round(item["target_start_sec"] + item["duration_sec"], 2)
+                item["target_start_sec"] = round(prev_end, 3)
+                item["target_end_sec"] = round(item["target_start_sec"] + item["duration_sec"], 3)
             prev_end = item["target_end_sec"]
         return cleaned
 
